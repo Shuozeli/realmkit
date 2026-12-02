@@ -1,0 +1,308 @@
+use super::*;
+use std::sync::Arc;
+use tokio::sync::Notify;
+
+/// Records what the driver called, in order.
+#[derive(Default)]
+struct Recorder {
+    calls: Vec<String>,
+    timers: Vec<Timer>,
+    leave_after_frames: usize,
+}
+
+impl SessionHandler<Vec<u8>> for Recorder {
+    type MapEvent = u32;
+    type Event = &'static str;
+
+    async fn before_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>) -> Result<()> {
+        Ok(())
+    }
+
+    async fn timers(&mut self) -> Vec<Timer> {
+        self.timers.clone()
+    }
+
+    async fn on_takeover(&mut self, _io: &mut Io<'_, Vec<u8>, u32>) -> Flow {
+        self.calls.push("takeover".into());
+        Flow::Leave
+    }
+
+    async fn on_frame(&mut self, io: &mut Io<'_, Vec<u8>, u32>, frame: Vec<u8>) -> Flow {
+        io.send.extend_from_slice(&frame);
+        self.calls.push(format!("frame {}", frame[0]));
+        let frames = self
+            .calls
+            .iter()
+            .filter(|call| call.starts_with("frame"))
+            .count();
+        if frames >= self.leave_after_frames {
+            Flow::Leave
+        } else {
+            Flow::Continue
+        }
+    }
+
+    async fn on_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, event: &'static str) -> Flow {
+        self.calls.push(format!("event {event}"));
+        Flow::Continue
+    }
+
+    async fn on_map_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, event: u32) -> Flow {
+        self.calls.push(format!("map {event}"));
+        Flow::Continue
+    }
+
+    async fn on_timer(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, index: usize) -> Flow {
+        self.calls.push(format!("timer {index}"));
+        self.timers[index].at = None;
+        if self.timers.iter().all(|timer| timer.at.is_none()) {
+            Flow::Leave
+        } else {
+            Flow::Continue
+        }
+    }
+
+    fn on_idle(&mut self, idle: Duration) {
+        self.calls.push(format!("idle {}", idle.as_secs()));
+    }
+
+    async fn on_heartbeat(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, _sequence: u32) -> Flow {
+        self.calls.push("heartbeat".into());
+        Flow::Continue
+    }
+}
+
+struct Mailbox(mpsc::UnboundedReceiver<&'static str>);
+
+impl EventSource for Mailbox {
+    type Event = &'static str;
+
+    async fn recv(&mut self) -> Option<&'static str> {
+        self.0.recv().await
+    }
+}
+
+#[derive(Default, Clone)]
+struct Takeover(Arc<Notify>);
+
+impl Signal for Takeover {
+    async fn wait(&self) {
+        self.0.notified().await
+    }
+}
+
+fn mailbox() -> (mpsc::UnboundedSender<&'static str>, Mailbox) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (tx, Mailbox(rx))
+}
+
+#[tokio::test]
+async fn frames_are_handled_in_order_and_leave_ends_the_loop() {
+    // Arrange
+    let (frame_tx, mut frames) = mpsc::channel(8);
+    for byte in [1u8, 2, 3] {
+        frame_tx.send(Ok(vec![byte])).await.unwrap();
+    }
+    let (_events_tx, mut events) = mailbox();
+    let takeover = Takeover::default();
+    let clock = engine_clock::system_clock();
+    let mut handler = Recorder {
+        leave_after_frames: 3,
+        ..Default::default()
+    };
+    let mut send = Vec::new();
+    let mut map_events = None;
+
+    // Act
+    let result = drive(
+        &mut handler,
+        &mut send,
+        &mut map_events,
+        Sources {
+            frames: &mut frames,
+            events: &mut events,
+            takeover: &takeover,
+            clock: clock.as_ref(),
+            idle: Duration::from_secs(60),
+        },
+    )
+    .await;
+
+    // Assert
+    assert!(result.is_ok());
+    let frames: Vec<&str> = handler
+        .calls
+        .iter()
+        .map(String::as_str)
+        .filter(|call| call.starts_with("frame"))
+        .collect();
+    assert_eq!(frames, ["frame 1", "frame 2", "frame 3"]);
+    assert_eq!(send, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn a_pending_takeover_wins_over_a_waiting_frame() {
+    // Arrange
+    let (frame_tx, mut frames) = mpsc::channel(8);
+    frame_tx.send(Ok(vec![9])).await.unwrap();
+    let (_events_tx, mut events) = mailbox();
+    let takeover = Takeover::default();
+    takeover.0.notify_one();
+    let clock = engine_clock::system_clock();
+    let mut handler = Recorder::default();
+    let mut send = Vec::new();
+    let mut map_events = None;
+
+    // Act
+    drive(
+        &mut handler,
+        &mut send,
+        &mut map_events,
+        Sources {
+            frames: &mut frames,
+            events: &mut events,
+            takeover: &takeover,
+            clock: clock.as_ref(),
+            idle: Duration::from_secs(60),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Assert
+    assert_eq!(handler.calls.first().map(String::as_str), Some("takeover"));
+    assert!(!handler.calls.iter().any(|call| call.starts_with("frame")));
+}
+
+#[tokio::test]
+async fn when_several_timers_are_due_the_first_listed_fires_first() {
+    // Arrange: both deadlines have passed; the later deadline is listed first.
+    let clock = engine_clock::controlled_clock_start_paused(Some(1_000));
+    let now = clock.now();
+    let (_frame_tx, mut frames) = mpsc::channel(8);
+    let (_events_tx, mut events) = mailbox();
+    let takeover = Takeover::default();
+    let mut handler = Recorder {
+        timers: vec![
+            Timer::simulation(Some(now)),
+            Timer::simulation(Some(now - Duration::from_millis(5))),
+        ],
+        ..Default::default()
+    };
+    let mut send = Vec::new();
+    let mut map_events = None;
+
+    // Act
+    drive(
+        &mut handler,
+        &mut send,
+        &mut map_events,
+        Sources {
+            frames: &mut frames,
+            events: &mut events,
+            takeover: &takeover,
+            clock: clock.as_ref(),
+            idle: Duration::from_secs(60),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Assert
+    let timers: Vec<&str> = handler
+        .calls
+        .iter()
+        .map(String::as_str)
+        .filter(|call| call.starts_with("timer"))
+        .collect();
+    assert_eq!(timers, ["timer 0", "timer 1"]);
+}
+
+#[tokio::test]
+async fn mailbox_and_map_events_reach_the_handler() {
+    // Arrange
+    let (frame_tx, mut frames) = mpsc::channel(8);
+    let (events_tx, mut events) = mailbox();
+    events_tx.send("hello").unwrap();
+    let (map_tx, map_rx) = broadcast::channel(4);
+    map_tx.send(7).unwrap();
+    let takeover = Takeover::default();
+    let clock = engine_clock::system_clock();
+    let mut handler = Recorder {
+        leave_after_frames: 1,
+        ..Default::default()
+    };
+    let mut send = Vec::new();
+    let mut map_events = Some(map_rx);
+    let ender = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        frame_tx.send(Ok(vec![1])).await.unwrap();
+    });
+
+    // Act
+    drive(
+        &mut handler,
+        &mut send,
+        &mut map_events,
+        Sources {
+            frames: &mut frames,
+            events: &mut events,
+            takeover: &takeover,
+            clock: clock.as_ref(),
+            idle: Duration::from_secs(60),
+        },
+    )
+    .await
+    .unwrap();
+    ender.await.unwrap();
+
+    // Assert
+    let event_index = handler.calls.iter().position(|call| call == "event hello");
+    let map_index = handler.calls.iter().position(|call| call == "map 7");
+    assert!(
+        event_index.is_some() && map_index.is_some(),
+        "{:?}",
+        handler.calls
+    );
+    assert!(event_index < map_index, "the mailbox outranks map events");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_client_hits_the_idle_limit() {
+    // Arrange
+    let (_frame_tx, mut frames) = mpsc::channel::<std::result::Result<Vec<u8>, String>>(8);
+    let (_events_tx, mut events) = mailbox();
+    let takeover = Takeover::default();
+    let clock = engine_clock::system_clock();
+    let mut handler = Recorder::default();
+    let mut send = Vec::new();
+    let mut map_events = None;
+
+    // Act
+    drive(
+        &mut handler,
+        &mut send,
+        &mut map_events,
+        Sources {
+            frames: &mut frames,
+            events: &mut events,
+            takeover: &takeover,
+            clock: clock.as_ref(),
+            idle: Duration::from_secs(5),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Assert
+    assert_eq!(handler.calls.last().map(String::as_str), Some("idle 5"));
+    let heartbeats = handler
+        .calls
+        .iter()
+        .filter(|call| *call == "heartbeat")
+        .count();
+    assert!(
+        (5..=6).contains(&heartbeats),
+        "one heartbeat per second: {heartbeats}"
+    );
+}

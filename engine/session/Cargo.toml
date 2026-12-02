@@ -1,0 +1,14 @@
+[package]
+name        = "engine-session"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "Engine: the event loop of one connected player (takeover, frames, mailbox, map events, timers, idle limit, heartbeat)."
+
+[dependencies]
+anyhow       = { workspace = true }
+tokio        = { workspace = true }
+engine-clock = { path = "../clock" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
