@@ -1,0 +1,10 @@
+[package]
+name        = "engine-clock"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "Engine: deterministic simulation clock and fixed-frame tick pacing."
+
+[dependencies]
+anyhow = { workspace = true }
+tokio  = { workspace = true }

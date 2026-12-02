@@ -1,0 +1,8 @@
+//! Engine persistence. A game keeps all durable state in one local SQLite
+//! file: the engine opens it (WAL, busy timeout, private file mode) and
+//! applies the game's ordered schema migrations; it also hashes passwords
+//! and keeps the resume tokens of the automatic reconnect.
+
+pub mod password;
+pub mod resume_tokens;
+pub mod sqlite;
