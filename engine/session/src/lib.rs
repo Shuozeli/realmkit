@@ -15,15 +15,20 @@
 //! 7. the transport heartbeat (wall clock, once per second).
 //!
 //! Exactly one source is handled per turn; [`SessionHandler::before_event`]
-//! runs before every wait. The loop ends when a handler returns
+//! runs before every wait. Handlers never touch the connection: they write
+//! frames into an [`Outbox`], which the driver delivers to the client, in
+//! order, after each call returns. The loop ends when a handler returns
 //! [`Flow::Leave`] (or the client's frame stream ends) with `Ok(())`, and
 //! with the error when `before_event` fails.
 
 use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use engine_clock::SimulationClock;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 
 /// What the loop does after a handler returns.
@@ -73,11 +78,67 @@ impl Timer {
     }
 }
 
-/// The connection resources a handler call may use: the writer to the
-/// client and the subscription to the current map's events, which a
-/// handler replaces when the player changes map.
-pub struct Io<'a, W, M> {
-    pub send: &'a mut W,
+/// The frames a handler wrote during one call. Every `write` is one whole
+/// frame (the transport sends it as one message and may transform it, for
+/// example to localize it), so frames are kept apart and delivered one by
+/// one, in order, by the driver.
+#[derive(Debug, Default)]
+pub struct Outbox {
+    frames: Vec<Vec<u8>>,
+}
+
+impl Outbox {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Queue one frame for the client.
+    pub fn push(&mut self, frame: Vec<u8>) {
+        self.frames.push(frame);
+    }
+
+    /// The frames queued so far, oldest first.
+    pub fn frames(&self) -> &[Vec<u8>] {
+        &self.frames
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    /// Write every queued frame to `writer`, one `write_all` per frame.
+    pub async fn deliver<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        for frame in self.frames.drain(..) {
+            writer.write_all(&frame).await?;
+        }
+        Ok(())
+    }
+}
+
+impl AsyncWrite for Outbox {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.frames.push(buf.to_vec());
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// What a handler call may use: the [`Outbox`] for frames to the client and
+/// the subscription to the current map's events, which a handler replaces
+/// when the player changes map.
+pub struct Io<'a, M> {
+    pub send: &'a mut Outbox,
     pub map_events: &'a mut Option<broadcast::Receiver<M>>,
 }
 
@@ -93,47 +154,45 @@ pub trait Signal: Sync {
 }
 
 /// The game's side of one connected player.
-pub trait SessionHandler<W: Send>: Send {
+pub trait SessionHandler: Send {
     type MapEvent: Clone + Send + 'static;
     type Event: Send;
 
     /// Runs before every wait.
     fn before_event(
         &mut self,
-        io: &mut Io<'_, W, Self::MapEvent>,
+        io: &mut Io<'_, Self::MapEvent>,
     ) -> impl Future<Output = Result<()>> + Send;
     /// The game's timers in priority order; [`Self::on_timer`] receives the
     /// index of the one that fired.
     fn timers(&mut self) -> impl Future<Output = Vec<Timer>> + Send;
-    fn on_takeover(
-        &mut self,
-        io: &mut Io<'_, W, Self::MapEvent>,
-    ) -> impl Future<Output = Flow> + Send;
+    fn on_takeover(&mut self, io: &mut Io<'_, Self::MapEvent>)
+        -> impl Future<Output = Flow> + Send;
     fn on_frame(
         &mut self,
-        io: &mut Io<'_, W, Self::MapEvent>,
+        io: &mut Io<'_, Self::MapEvent>,
         frame: Vec<u8>,
     ) -> impl Future<Output = Flow> + Send;
     fn on_event(
         &mut self,
-        io: &mut Io<'_, W, Self::MapEvent>,
+        io: &mut Io<'_, Self::MapEvent>,
         event: Self::Event,
     ) -> impl Future<Output = Flow> + Send;
     fn on_map_event(
         &mut self,
-        io: &mut Io<'_, W, Self::MapEvent>,
+        io: &mut Io<'_, Self::MapEvent>,
         event: Self::MapEvent,
     ) -> impl Future<Output = Flow> + Send;
     fn on_timer(
         &mut self,
-        io: &mut Io<'_, W, Self::MapEvent>,
+        io: &mut Io<'_, Self::MapEvent>,
         index: usize,
     ) -> impl Future<Output = Flow> + Send;
     /// The client sent nothing for the idle limit; the loop then ends.
     fn on_idle(&mut self, idle: Duration);
     fn on_heartbeat(
         &mut self,
-        io: &mut Io<'_, W, Self::MapEvent>,
+        io: &mut Io<'_, Self::MapEvent>,
         sequence: u32,
     ) -> impl Future<Output = Flow> + Send;
 }
@@ -150,7 +209,9 @@ pub struct Sources<'a, E, T> {
     pub idle: Duration,
 }
 
-/// Run one connected player's loop until a handler leaves.
+/// Run one connected player's loop until a handler leaves. Frames the
+/// handlers queue are written to `send` after each call; a failed write
+/// ends the loop (with the error if it happened after `before_event`).
 pub async fn drive<W, H, E, T>(
     handler: &mut H,
     send: &mut W,
@@ -158,8 +219,8 @@ pub async fn drive<W, H, E, T>(
     sources: Sources<'_, E, T>,
 ) -> Result<()>
 where
-    W: Send,
-    H: SessionHandler<W>,
+    W: AsyncWrite + Unpin + Send,
+    H: SessionHandler,
     E: EventSource<Event = H::Event>,
     T: Signal,
 {
@@ -174,12 +235,15 @@ where
     let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_inbound = tokio::time::Instant::now();
+    let mut outbox = Outbox::new();
     loop {
         let mut io = Io {
-            send: &mut *send,
+            send: &mut outbox,
             map_events: &mut *map_events,
         };
-        handler.before_event(&mut io).await?;
+        let prepared = handler.before_event(&mut io).await;
+        io.send.deliver(send).await?;
+        prepared?;
         let timers = handler.timers().await;
         let simulation_at = earliest(&timers, TimerClock::Simulation);
         let wall_at = earliest(&timers, TimerClock::Wall);
@@ -231,6 +295,10 @@ where
                 handler.on_heartbeat(&mut io, heartbeat_sequence).await
             }
         };
+        if let Err(error) = io.send.deliver(send).await {
+            tracing::warn!("session write failed: {error}");
+            return Ok(());
+        }
         if flow == Flow::Leave {
             return Ok(());
         }

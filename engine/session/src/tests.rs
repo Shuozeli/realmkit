@@ -10,11 +10,11 @@ struct Recorder {
     leave_after_frames: usize,
 }
 
-impl SessionHandler<Vec<u8>> for Recorder {
+impl SessionHandler for Recorder {
     type MapEvent = u32;
     type Event = &'static str;
 
-    async fn before_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>) -> Result<()> {
+    async fn before_event(&mut self, _io: &mut Io<'_, u32>) -> Result<()> {
         Ok(())
     }
 
@@ -22,13 +22,13 @@ impl SessionHandler<Vec<u8>> for Recorder {
         self.timers.clone()
     }
 
-    async fn on_takeover(&mut self, _io: &mut Io<'_, Vec<u8>, u32>) -> Flow {
+    async fn on_takeover(&mut self, _io: &mut Io<'_, u32>) -> Flow {
         self.calls.push("takeover".into());
         Flow::Leave
     }
 
-    async fn on_frame(&mut self, io: &mut Io<'_, Vec<u8>, u32>, frame: Vec<u8>) -> Flow {
-        io.send.extend_from_slice(&frame);
+    async fn on_frame(&mut self, io: &mut Io<'_, u32>, frame: Vec<u8>) -> Flow {
+        io.send.push(frame.clone());
         self.calls.push(format!("frame {}", frame[0]));
         let frames = self
             .calls
@@ -42,17 +42,17 @@ impl SessionHandler<Vec<u8>> for Recorder {
         }
     }
 
-    async fn on_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, event: &'static str) -> Flow {
+    async fn on_event(&mut self, _io: &mut Io<'_, u32>, event: &'static str) -> Flow {
         self.calls.push(format!("event {event}"));
         Flow::Continue
     }
 
-    async fn on_map_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, event: u32) -> Flow {
+    async fn on_map_event(&mut self, _io: &mut Io<'_, u32>, event: u32) -> Flow {
         self.calls.push(format!("map {event}"));
         Flow::Continue
     }
 
-    async fn on_timer(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, index: usize) -> Flow {
+    async fn on_timer(&mut self, _io: &mut Io<'_, u32>, index: usize) -> Flow {
         self.calls.push(format!("timer {index}"));
         self.timers[index].at = None;
         if self.timers.iter().all(|timer| timer.at.is_none()) {
@@ -66,7 +66,7 @@ impl SessionHandler<Vec<u8>> for Recorder {
         self.calls.push(format!("idle {}", idle.as_secs()));
     }
 
-    async fn on_heartbeat(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, _sequence: u32) -> Flow {
+    async fn on_heartbeat(&mut self, _io: &mut Io<'_, u32>, _sequence: u32) -> Flow {
         self.calls.push("heartbeat".into());
         Flow::Continue
     }
@@ -305,4 +305,81 @@ async fn a_silent_client_hits_the_idle_limit() {
         (5..=6).contains(&heartbeats),
         "one heartbeat per second: {heartbeats}"
     );
+}
+
+/// Records each `write` call separately, like a message-per-write transport.
+#[derive(Default)]
+struct MessageWriter(Vec<Vec<u8>>);
+
+impl tokio::io::AsyncWrite for MessageWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.0.push(buf.to_vec());
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn each_queued_frame_reaches_the_transport_as_its_own_write() {
+    // Arrange: a handler that queues two frames per client frame.
+    let (frame_tx, mut frames) = mpsc::channel(8);
+    frame_tx.send(Ok(vec![1, 1])).await.unwrap();
+    frame_tx.send(Ok(vec![2, 2])).await.unwrap();
+    let (_events_tx, mut events) = mailbox();
+    let takeover = Takeover::default();
+    let clock = engine_clock::system_clock();
+    let mut handler = Recorder {
+        leave_after_frames: 2,
+        ..Default::default()
+    };
+    let mut send = MessageWriter::default();
+    let mut map_events = None;
+
+    // Act
+    drive(
+        &mut handler,
+        &mut send,
+        &mut map_events,
+        Sources {
+            frames: &mut frames,
+            events: &mut events,
+            takeover: &takeover,
+            clock: clock.as_ref(),
+            idle: Duration::from_secs(60),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Assert: one write per frame, in order, never merged.
+    assert_eq!(send.0, [vec![1, 1], vec![2, 2]]);
+}
+
+#[test]
+fn an_outbox_keeps_each_write_as_its_own_frame() {
+    // Arrange
+    let mut outbox = Outbox::new();
+
+    // Act
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(async {
+            outbox.write_all(b"first").await.unwrap();
+            outbox.write_all(b"second").await.unwrap();
+        });
+
+    // Assert
+    assert_eq!(outbox.frames(), [b"first".to_vec(), b"second".to_vec()]);
 }
