@@ -1,5 +1,7 @@
 use super::*;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::sync::Notify;
 
 /// Records what the driver called, in order.
@@ -11,10 +13,11 @@ struct Recorder {
 }
 
 impl SessionHandler for Recorder {
+    type Message = Vec<u8>;
     type MapEvent = u32;
     type Event = &'static str;
 
-    async fn before_event(&mut self, _io: &mut Io<'_, u32>) -> Result<()> {
+    async fn before_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>) -> Result<()> {
         Ok(())
     }
 
@@ -22,12 +25,12 @@ impl SessionHandler for Recorder {
         self.timers.clone()
     }
 
-    async fn on_takeover(&mut self, _io: &mut Io<'_, u32>) -> Flow {
+    async fn on_takeover(&mut self, _io: &mut Io<'_, Vec<u8>, u32>) -> Flow {
         self.calls.push("takeover".into());
         Flow::Leave
     }
 
-    async fn on_frame(&mut self, io: &mut Io<'_, u32>, frame: Vec<u8>) -> Flow {
+    async fn on_frame(&mut self, io: &mut Io<'_, Vec<u8>, u32>, frame: Vec<u8>) -> Flow {
         io.send.push(frame.clone());
         self.calls.push(format!("frame {}", frame[0]));
         let frames = self
@@ -42,17 +45,17 @@ impl SessionHandler for Recorder {
         }
     }
 
-    async fn on_event(&mut self, _io: &mut Io<'_, u32>, event: &'static str) -> Flow {
+    async fn on_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, event: &'static str) -> Flow {
         self.calls.push(format!("event {event}"));
         Flow::Continue
     }
 
-    async fn on_map_event(&mut self, _io: &mut Io<'_, u32>, event: u32) -> Flow {
+    async fn on_map_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, event: u32) -> Flow {
         self.calls.push(format!("map {event}"));
         Flow::Continue
     }
 
-    async fn on_timer(&mut self, _io: &mut Io<'_, u32>, index: usize) -> Flow {
+    async fn on_timer(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, index: usize) -> Flow {
         self.calls.push(format!("timer {index}"));
         self.timers[index].at = None;
         if self.timers.iter().all(|timer| timer.at.is_none()) {
@@ -66,7 +69,7 @@ impl SessionHandler for Recorder {
         self.calls.push(format!("idle {}", idle.as_secs()));
     }
 
-    async fn on_heartbeat(&mut self, _io: &mut Io<'_, u32>, _sequence: u32) -> Flow {
+    async fn on_heartbeat(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, _sequence: u32) -> Flow {
         self.calls.push("heartbeat".into());
         Flow::Continue
     }
@@ -366,20 +369,48 @@ async fn each_queued_frame_reaches_the_transport_as_its_own_write() {
     assert_eq!(send.0, [vec![1, 1], vec![2, 2]]);
 }
 
+/// Encodes to `[tag, tag]`, so the test sees what the driver encoded.
+struct Tagged(u8);
+
+impl Encode for Tagged {
+    fn encode(self) -> Vec<u8> {
+        vec![self.0, self.0]
+    }
+}
+
 #[test]
-fn an_outbox_keeps_each_write_as_its_own_frame() {
+fn an_outbox_encodes_each_message_into_its_own_write() {
     // Arrange
     let mut outbox = Outbox::new();
+    outbox.push(Tagged(1));
+    outbox.push(Tagged(2));
+    let mut writer = MessageWriter(Vec::new());
 
     // Act
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
-        .block_on(async {
-            outbox.write_all(b"first").await.unwrap();
-            outbox.write_all(b"second").await.unwrap();
-        });
+        .block_on(outbox.deliver(&mut writer))
+        .unwrap();
 
     // Assert
-    assert_eq!(outbox.frames(), [b"first".to_vec(), b"second".to_vec()]);
+    assert_eq!(writer.0, [vec![1, 1], vec![2, 2]]);
+    assert!(outbox.is_empty());
+}
+
+#[test]
+fn appending_an_outbox_keeps_both_orders_and_empties_the_source() {
+    // Arrange
+    let mut first = Outbox::new();
+    first.push(1);
+    let mut second = Outbox::new();
+    second.push(2);
+    second.push(3);
+
+    // Act
+    first.append(&mut second);
+
+    // Assert
+    assert_eq!(first.messages(), [1, 2, 3]);
+    assert!(second.is_empty());
 }

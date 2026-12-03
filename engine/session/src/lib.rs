@@ -15,15 +15,13 @@
 //! 7. the transport heartbeat (wall clock, once per second).
 //!
 //! Exactly one source is handled per turn; [`SessionHandler::before_event`]
-//! runs before every wait. Handlers never touch the connection: they write
-//! frames into an [`Outbox`], which the driver delivers to the client, in
-//! order, after each call returns. The loop ends when a handler returns
+//! runs before every wait. Handlers never touch the connection: they queue
+//! typed messages in an [`Outbox`], which the driver encodes ([`Encode`])
+//! and delivers to the client, in order, after each call returns. The loop ends when a handler returns
 //! [`Flow::Leave`] (or the client's frame stream ends) with `Ok(())`, and
 //! with the error when `before_event` fails.
 
 use std::future::Future;
-use std::pin::Pin;
-use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -78,69 +76,100 @@ impl Timer {
     }
 }
 
-/// The frames a handler wrote during one call. Every `write` is one whole
-/// frame (the transport sends it as one message and may transform it, for
-/// example to localize it), so frames are kept apart and delivered one by
-/// one, in order, by the driver.
-#[derive(Debug, Default)]
-pub struct Outbox {
-    frames: Vec<Vec<u8>>,
+/// A message the driver can put on the wire. Each message becomes one
+/// frame: one `write` on the transport, which sends it as one message and
+/// may transform it (for example to localize it).
+pub trait Encode: Send {
+    fn encode(self) -> Vec<u8>;
 }
 
-impl Outbox {
+/// Raw bytes are already a frame.
+impl Encode for Vec<u8> {
+    fn encode(self) -> Vec<u8> {
+        self
+    }
+}
+
+/// The messages a handler queued for its client during one call. The
+/// driver encodes and delivers them one by one, in order, after the call
+/// returns; handlers never touch the connection.
+#[derive(Debug)]
+pub struct Outbox<M> {
+    messages: Vec<M>,
+}
+
+impl<M> Default for Outbox<M> {
+    fn default() -> Self {
+        Self {
+            messages: Vec::new(),
+        }
+    }
+}
+
+impl<M> Outbox<M> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Queue one frame for the client.
-    pub fn push(&mut self, frame: Vec<u8>) {
-        self.frames.push(frame);
+    /// Queue one message for the client.
+    pub fn push(&mut self, message: M) {
+        self.messages.push(message);
     }
 
-    /// The frames queued so far, oldest first.
-    pub fn frames(&self) -> &[Vec<u8>] {
-        &self.frames
+    /// Queue every message of `other`, in order, leaving it empty.
+    pub fn append(&mut self, other: &mut Outbox<M>) {
+        self.messages.append(&mut other.messages);
+    }
+
+    /// The messages queued so far, oldest first.
+    pub fn messages(&self) -> &[M] {
+        &self.messages
+    }
+
+    pub fn len(&self) -> usize {
+        self.messages.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.frames.is_empty()
+        self.messages.is_empty()
     }
 
-    /// Write every queued frame to `writer`, one `write_all` per frame.
+    /// Drop every queued message.
+    pub fn clear(&mut self) {
+        self.messages.clear();
+    }
+
+    /// Take every queued message, oldest first, leaving the outbox empty.
+    pub fn take(&mut self) -> Vec<M> {
+        std::mem::take(&mut self.messages)
+    }
+
+    pub fn into_messages(self) -> Vec<M> {
+        self.messages
+    }
+}
+
+impl<M: Encode> Outbox<M> {
+    /// Encode every queued message and write it to `writer`, one
+    /// `write_all` per message.
     pub async fn deliver<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        for frame in self.frames.drain(..) {
-            writer.write_all(&frame).await?;
+        for message in self.messages.drain(..) {
+            writer.write_all(&message.encode()).await?;
         }
         Ok(())
     }
 }
 
-impl AsyncWrite for Outbox {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        self.frames.push(buf.to_vec());
-        Poll::Ready(Ok(buf.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
+/// What a handler call may use: the [`Outbox`] for messages to the client
+/// and the subscription to the current map's events, which a handler
+/// replaces when the player changes map.
+pub struct Io<'a, Out, Map> {
+    pub send: &'a mut Outbox<Out>,
+    pub map_events: &'a mut Option<broadcast::Receiver<Map>>,
 }
 
-/// What a handler call may use: the [`Outbox`] for frames to the client and
-/// the subscription to the current map's events, which a handler replaces
-/// when the player changes map.
-pub struct Io<'a, M> {
-    pub send: &'a mut Outbox,
-    pub map_events: &'a mut Option<broadcast::Receiver<M>>,
-}
+/// The [`Io`] of a [`SessionHandler`].
+pub type HandlerIo<'a, H> = Io<'a, <H as SessionHandler>::Message, <H as SessionHandler>::MapEvent>;
 
 /// Inbound client frames. `None` or an error ends the session.
 pub trait FrameSource: Send {
@@ -176,44 +205,45 @@ pub trait Signal: Sync {
 
 /// The game's side of one connected player.
 pub trait SessionHandler: Send {
+    /// What the handlers queue for the client; the driver encodes it.
+    type Message: Encode;
     type MapEvent: Clone + Send + 'static;
     type Event: Send;
 
     /// Runs before every wait.
     fn before_event(
         &mut self,
-        io: &mut Io<'_, Self::MapEvent>,
+        io: &mut HandlerIo<'_, Self>,
     ) -> impl Future<Output = Result<()>> + Send;
     /// The game's timers in priority order; [`Self::on_timer`] receives the
     /// index of the one that fired.
     fn timers(&mut self) -> impl Future<Output = Vec<Timer>> + Send;
-    fn on_takeover(&mut self, io: &mut Io<'_, Self::MapEvent>)
-        -> impl Future<Output = Flow> + Send;
+    fn on_takeover(&mut self, io: &mut HandlerIo<'_, Self>) -> impl Future<Output = Flow> + Send;
     fn on_frame(
         &mut self,
-        io: &mut Io<'_, Self::MapEvent>,
+        io: &mut HandlerIo<'_, Self>,
         frame: Vec<u8>,
     ) -> impl Future<Output = Flow> + Send;
     fn on_event(
         &mut self,
-        io: &mut Io<'_, Self::MapEvent>,
+        io: &mut HandlerIo<'_, Self>,
         event: Self::Event,
     ) -> impl Future<Output = Flow> + Send;
     fn on_map_event(
         &mut self,
-        io: &mut Io<'_, Self::MapEvent>,
+        io: &mut HandlerIo<'_, Self>,
         event: Self::MapEvent,
     ) -> impl Future<Output = Flow> + Send;
     fn on_timer(
         &mut self,
-        io: &mut Io<'_, Self::MapEvent>,
+        io: &mut HandlerIo<'_, Self>,
         index: usize,
     ) -> impl Future<Output = Flow> + Send;
     /// The client sent nothing for the idle limit; the loop then ends.
     fn on_idle(&mut self, idle: Duration);
     fn on_heartbeat(
         &mut self,
-        io: &mut Io<'_, Self::MapEvent>,
+        io: &mut HandlerIo<'_, Self>,
         sequence: u32,
     ) -> impl Future<Output = Flow> + Send;
 }
@@ -229,8 +259,8 @@ pub struct Sources<'a, F, E, T> {
     pub idle: Duration,
 }
 
-/// Run one connected player's loop until a handler leaves. Frames the
-/// handlers queue are written to `send` after each call; a failed write
+/// Run one connected player's loop until a handler leaves. Messages the
+/// handlers queue are encoded and written to `send` after each call; a failed write
 /// ends the loop (with the error if it happened after `before_event`).
 pub async fn drive<W, H, F, E, T>(
     handler: &mut H,

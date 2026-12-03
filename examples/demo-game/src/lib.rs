@@ -25,7 +25,9 @@ use axum::routing::get;
 use axum::Router;
 use engine_clock::SharedSimulationClock;
 use engine_persist::sqlite::Schema;
-use engine_session::{EventSource, Flow, Io, SessionHandler, Signal, Sources, Timer};
+use engine_session::{
+    Encode, EventSource, Flow, HandlerIo, SessionHandler, Signal, Sources, Timer,
+};
 use protocol::{C2s, S2c};
 use tokio::sync::{broadcast, Mutex};
 
@@ -282,11 +284,18 @@ struct DemoSession {
     next_save: Instant,
 }
 
+impl Encode for S2c {
+    fn encode(self) -> Vec<u8> {
+        S2c::encode(&self)
+    }
+}
+
 impl SessionHandler for DemoSession {
+    type Message = S2c;
     type MapEvent = S2c;
     type Event = ();
 
-    async fn before_event(&mut self, _io: &mut Io<'_, S2c>) -> Result<()> {
+    async fn before_event(&mut self, _io: &mut HandlerIo<'_, Self>) -> Result<()> {
         Ok(())
     }
 
@@ -294,11 +303,11 @@ impl SessionHandler for DemoSession {
         vec![Timer::simulation(Some(self.next_save))]
     }
 
-    async fn on_takeover(&mut self, _io: &mut Io<'_, S2c>) -> Flow {
+    async fn on_takeover(&mut self, _io: &mut HandlerIo<'_, Self>) -> Flow {
         Flow::Leave
     }
 
-    async fn on_frame(&mut self, _io: &mut Io<'_, S2c>, frame: Vec<u8>) -> Flow {
+    async fn on_frame(&mut self, _io: &mut HandlerIo<'_, Self>, frame: Vec<u8>) -> Flow {
         let Ok(message) = C2s::decode(&frame) else {
             return Flow::Leave;
         };
@@ -328,16 +337,16 @@ impl SessionHandler for DemoSession {
         Flow::Continue
     }
 
-    async fn on_event(&mut self, _io: &mut Io<'_, S2c>, _event: ()) -> Flow {
+    async fn on_event(&mut self, _io: &mut HandlerIo<'_, Self>, _event: ()) -> Flow {
         Flow::Continue
     }
 
-    async fn on_map_event(&mut self, io: &mut Io<'_, S2c>, event: S2c) -> Flow {
-        io.send.push(event.encode());
+    async fn on_map_event(&mut self, io: &mut HandlerIo<'_, Self>, event: S2c) -> Flow {
+        io.send.push(event);
         Flow::Continue
     }
 
-    async fn on_timer(&mut self, _io: &mut Io<'_, S2c>, _index: usize) -> Flow {
+    async fn on_timer(&mut self, _io: &mut HandlerIo<'_, Self>, _index: usize) -> Flow {
         self.next_save = self.game.clock.now() + AUTOSAVE;
         if let Err(error) = save(&self.game, &self.name, self.position).await {
             tracing::warn!("demo autosave failed: {error:#}");
@@ -349,8 +358,8 @@ impl SessionHandler for DemoSession {
         tracing::info!("{} was silent for {} s", self.name, idle.as_secs());
     }
 
-    async fn on_heartbeat(&mut self, io: &mut Io<'_, S2c>, sequence: u32) -> Flow {
-        io.send.push(S2c::Heartbeat { sequence }.encode());
+    async fn on_heartbeat(&mut self, io: &mut HandlerIo<'_, Self>, sequence: u32) -> Flow {
+        io.send.push(S2c::Heartbeat { sequence });
         Flow::Continue
     }
 }
