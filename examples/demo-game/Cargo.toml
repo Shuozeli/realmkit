@@ -1,0 +1,27 @@
+[package]
+name        = "demo-game"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "demo-grid: a tiny multiplayer game built only on the engine crates (login, chat, grid movement, saves)."
+
+[[bin]]
+name = "demo-game"
+path = "src/main.rs"
+
+[dependencies]
+engine-clock   = { path = "../../engine/clock" }
+engine-net     = { path = "../../engine/net" }
+engine-persist = { path = "../../engine/persist" }
+engine-session = { path = "../../engine/session" }
+anyhow   = { workspace = true }
+tokio    = { workspace = true }
+tracing  = { workspace = true }
+tracing-subscriber = { workspace = true }
+axum     = { version = "0.8", features = ["ws"] }
+rusqlite = { version = "=0.37.0", features = ["bundled"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"
+futures-util      = "0.3"
+uuid              = { workspace = true }

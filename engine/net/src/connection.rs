@@ -65,6 +65,14 @@ pub struct FrameReader {
     buf: Vec<u8>,
 }
 
+impl FrameReader {
+    /// The inbound messages themselves, one per client WebSocket message,
+    /// for a game whose frames are whole messages.
+    pub fn into_messages(self) -> mpsc::UnboundedReceiver<Vec<u8>> {
+        self.rx
+    }
+}
+
 impl tokio::io::AsyncRead for FrameReader {
     fn poll_read(
         mut self: Pin<&mut Self>,

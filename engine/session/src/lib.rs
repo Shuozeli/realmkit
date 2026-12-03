@@ -142,6 +142,27 @@ pub struct Io<'a, M> {
     pub map_events: &'a mut Option<broadcast::Receiver<M>>,
 }
 
+/// Inbound client frames. `None` or an error ends the session.
+pub trait FrameSource: Send {
+    fn next_frame(
+        &mut self,
+    ) -> impl Future<Output = Option<std::result::Result<Vec<u8>, String>>> + Send;
+}
+
+/// Frames decoded by a reader task (a stream transport).
+impl FrameSource for mpsc::Receiver<std::result::Result<Vec<u8>, String>> {
+    async fn next_frame(&mut self) -> Option<std::result::Result<Vec<u8>, String>> {
+        self.recv().await
+    }
+}
+
+/// One message per frame (a message transport such as a WebSocket).
+impl FrameSource for mpsc::UnboundedReceiver<Vec<u8>> {
+    async fn next_frame(&mut self) -> Option<std::result::Result<Vec<u8>, String>> {
+        self.recv().await.map(Ok)
+    }
+}
+
 /// A session's own mailbox (events addressed to this player).
 pub trait EventSource: Send {
     type Event: Send;
@@ -198,10 +219,9 @@ pub trait SessionHandler: Send {
 }
 
 /// Everything the loop waits on besides the handler's own timers.
-pub struct Sources<'a, E, T> {
-    /// Decoded-length frames from the client; `None` or an error ends the
-    /// session.
-    pub frames: &'a mut mpsc::Receiver<std::result::Result<Vec<u8>, String>>,
+pub struct Sources<'a, F, E, T> {
+    /// Frames from the client; `None` or an error ends the session.
+    pub frames: &'a mut F,
     pub events: &'a mut E,
     pub takeover: &'a T,
     pub clock: &'a dyn SimulationClock,
@@ -212,15 +232,16 @@ pub struct Sources<'a, E, T> {
 /// Run one connected player's loop until a handler leaves. Frames the
 /// handlers queue are written to `send` after each call; a failed write
 /// ends the loop (with the error if it happened after `before_event`).
-pub async fn drive<W, H, E, T>(
+pub async fn drive<W, H, F, E, T>(
     handler: &mut H,
     send: &mut W,
     map_events: &mut Option<broadcast::Receiver<H::MapEvent>>,
-    sources: Sources<'_, E, T>,
+    sources: Sources<'_, F, E, T>,
 ) -> Result<()>
 where
     W: AsyncWrite + Unpin + Send,
     H: SessionHandler,
+    F: FrameSource,
     E: EventSource<Event = H::Event>,
     T: Signal,
 {
@@ -259,7 +280,7 @@ where
         let woke = tokio::select! {
             biased;
             _ = takeover.wait() => Woke::Takeover,
-            frame = frames.recv() => Woke::Frame(frame),
+            frame = frames.next_frame() => Woke::Frame(frame),
             Some(event) = events.recv() => Woke::Event(event),
             Some(Ok(event)) = async {
                 match io.map_events.as_mut() {

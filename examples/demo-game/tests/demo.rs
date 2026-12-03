@@ -1,0 +1,181 @@
+//! demo-grid end to end: a real server on a throwaway SQLite file and real
+//! WebSocket clients.
+
+use std::time::Duration;
+
+use demo_game::protocol::{C2s, S2c};
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message;
+
+type Client =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct Server {
+    address: std::net::SocketAddr,
+    directory: std::path::PathBuf,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let directory = std::env::temp_dir().join(format!("demo-grid-{}", uuid::Uuid::new_v4()));
+        let storage_url = format!("sqlite://{}", directory.join("demo.sqlite3").display());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { demo_game::serve(listener, &storage_url).await.unwrap() });
+        Self { address, directory }
+    }
+
+    async fn connect(&self) -> Client {
+        tokio_tungstenite::connect_async(format!("ws://{}/ws", self.address))
+            .await
+            .unwrap()
+            .0
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+async fn send(client: &mut Client, message: C2s) {
+    client
+        .send(Message::Binary(message.encode().into()))
+        .await
+        .unwrap();
+}
+
+/// The next server message that is not a heartbeat.
+async fn next(client: &mut Client) -> S2c {
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("a server message in time")
+            .expect("open link")
+            .unwrap();
+        if let Message::Binary(bytes) = frame {
+            match S2c::decode(&bytes).unwrap() {
+                S2c::Heartbeat { .. } => continue,
+                message => return message,
+            }
+        }
+    }
+}
+
+async fn log_in(server: &Server, name: &str, password: &str) -> (Client, S2c) {
+    let mut client = server.connect().await;
+    send(
+        &mut client,
+        C2s::Login {
+            name: name.into(),
+            password: password.into(),
+        },
+    )
+    .await;
+    let reply = next(&mut client).await;
+    (client, reply)
+}
+
+#[tokio::test]
+async fn players_see_each_others_chat_and_moves() {
+    // Arrange
+    let server = Server::start().await;
+    let (mut ann, _) = log_in(&server, "ann", "pw-a").await;
+    let (mut bob, _) = log_in(&server, "bob", "pw-b").await;
+
+    // Act
+    send(
+        &mut ann,
+        C2s::Say {
+            text: "hi bob".into(),
+        },
+    )
+    .await;
+    send(&mut ann, C2s::Move { dx: 1, dy: -1 }).await;
+
+    // Assert
+    assert_eq!(
+        next(&mut bob).await,
+        S2c::Said {
+            name: "ann".into(),
+            text: "hi bob".into()
+        }
+    );
+    assert_eq!(
+        next(&mut bob).await,
+        S2c::Moved {
+            name: "ann".into(),
+            x: 17,
+            y: 15
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_returning_player_continues_from_the_saved_position() {
+    // Arrange
+    let server = Server::start().await;
+    let (mut ann, welcome) = log_in(&server, "ann", "pw").await;
+    assert_eq!(welcome, S2c::Welcome { x: 16, y: 16 });
+    send(&mut ann, C2s::Move { dx: 3, dy: 2 }).await;
+    let _ = next(&mut ann).await;
+    send(&mut ann, C2s::Quit).await;
+    while ann.next().await.is_some() {}
+
+    // Act
+    let (_ann, welcome) = log_in(&server, "ann", "pw").await;
+
+    // Assert
+    assert_eq!(welcome, S2c::Welcome { x: 19, y: 18 });
+}
+
+#[tokio::test]
+async fn a_wrong_password_and_a_second_login_are_refused() {
+    // Arrange
+    let server = Server::start().await;
+    let (_ann, _) = log_in(&server, "ann", "right").await;
+
+    // Act
+    let (_, wrong) = log_in(&server, "ann", "wrong").await;
+    let (_, twice) = log_in(&server, "ann", "right").await;
+
+    // Assert
+    assert_eq!(
+        wrong,
+        S2c::Refused {
+            reason: "wrong password".into()
+        }
+    );
+    assert_eq!(
+        twice,
+        S2c::Refused {
+            reason: "already online".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn the_server_sends_heartbeats_while_the_player_is_idle() {
+    // Arrange
+    let server = Server::start().await;
+    let (mut ann, _) = log_in(&server, "ann", "pw").await;
+
+    // Act
+    let mut heartbeats = 0;
+    while heartbeats < 2 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ann.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Binary(bytes) = frame {
+            if let S2c::Heartbeat { .. } = S2c::decode(&bytes).unwrap() {
+                heartbeats += 1;
+            }
+        }
+    }
+
+    // Assert
+    assert_eq!(heartbeats, 2);
+}

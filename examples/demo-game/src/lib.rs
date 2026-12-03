@@ -1,0 +1,356 @@
+//! demo-grid: the engine's second game.
+//!
+//! Players log in with a name and a password (a new name creates the
+//! player), chat with everyone online, and walk on a 32 × 32 grid. Each
+//! position is saved in the game's SQLite file every few seconds and when
+//! the player leaves, so a reconnect continues where it stopped.
+//!
+//! It uses only the engine crates: `engine-net` for the WebSocket link, the
+//! Origin allowlist and the no-JSON contract; `engine-session` for each
+//! player's event loop; `engine-persist` for storage and password hashing;
+//! `engine-clock` for the autosave timer. If this game needs something the
+//! engine does not offer, the engine is not generic enough yet.
+
+pub mod protocol;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use axum::extract::ws::{WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
+use engine_clock::SharedSimulationClock;
+use engine_persist::sqlite::Schema;
+use engine_session::{EventSource, Flow, Io, SessionHandler, Signal, Sources, Timer};
+use protocol::{C2s, S2c};
+use tokio::sync::{broadcast, Mutex};
+
+/// The grid is `GRID` cells wide and tall.
+pub const GRID: i32 = 32;
+/// How often a connected player's position is saved.
+pub const AUTOSAVE: Duration = Duration::from_secs(5);
+/// A client must log in within this time.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// A client must send something at least this often.
+const IDLE_LIMIT: Duration = Duration::from_secs(120);
+
+const SCHEMA: Schema = Schema {
+    steps: &["CREATE TABLE players (
+        name TEXT PRIMARY KEY NOT NULL,
+        password TEXT NOT NULL,
+        x INTEGER NOT NULL,
+        y INTEGER NOT NULL
+    );
+    PRAGMA user_version = 1;"],
+};
+
+/// Who is online and the channel every player's events go out on.
+struct Room {
+    online: HashMap<String, (i32, i32)>,
+    events: broadcast::Sender<S2c>,
+}
+
+#[derive(Clone)]
+struct Game {
+    room: Arc<Mutex<Room>>,
+    storage_url: Arc<str>,
+    clock: SharedSimulationClock,
+}
+
+/// The HTTP app: `/ws` only, behind the engine's no-JSON contract. Browser
+/// origins are not admitted (the demo has no web client).
+pub fn app(storage_url: &str, clock: SharedSimulationClock) -> Result<Router> {
+    engine_persist::sqlite::connect(storage_url, &SCHEMA).context("open the demo save")?;
+    let (events, _) = broadcast::channel(256);
+    let game = Game {
+        room: Arc::new(Mutex::new(Room {
+            online: HashMap::new(),
+            events,
+        })),
+        storage_url: storage_url.into(),
+        clock,
+    };
+    let origins = Arc::new(engine_net::origin::Policy::parse("")?);
+    Ok(Router::new()
+        .route(
+            "/ws",
+            get(
+                move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade, state: State<Game>| {
+                    let origins = Arc::clone(&origins);
+                    async move {
+                        if !origins.allows(&headers) {
+                            return axum::http::StatusCode::FORBIDDEN.into_response();
+                        }
+                        ws.on_upgrade(move |socket| connection(socket, state.0))
+                            .into_response()
+                    }
+                },
+            ),
+        )
+        .layer(axum::middleware::from_fn(
+            engine_net::serving::forbid_json_serving,
+        ))
+        .with_state(game))
+}
+
+/// Serve the game on `listener` until the process ends.
+pub async fn serve(listener: tokio::net::TcpListener, storage_url: &str) -> Result<()> {
+    let app = app(storage_url, engine_clock::system_clock())?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn connection(socket: WebSocket, game: Game) {
+    let (mut send, reader, link) = engine_net::connection::open(socket, None);
+    let mut frames = reader.into_messages();
+    match session(&game, &mut send, &mut frames).await {
+        Ok(()) => {}
+        Err(error) => tracing::info!("demo session ended: {error:#}"),
+    }
+    link.close(false).await;
+}
+
+async fn write(send: &mut engine_net::connection::FrameWriter, message: &S2c) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    send.write_all(&message.encode()).await?;
+    Ok(())
+}
+
+async fn session(
+    game: &Game,
+    send: &mut engine_net::connection::FrameWriter,
+    frames: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+) -> Result<()> {
+    let first = tokio::time::timeout(LOGIN_TIMEOUT, frames.recv())
+        .await
+        .context("no login in time")?
+        .context("closed before login")?;
+    let C2s::Login { name, password } = C2s::decode(&first)? else {
+        write(
+            send,
+            &S2c::Refused {
+                reason: "log in first".into(),
+            },
+        )
+        .await?;
+        return Ok(());
+    };
+    let position = match login(game, &name, &password).await? {
+        Ok(position) => position,
+        Err(reason) => {
+            write(send, &S2c::Refused { reason }).await?;
+            return Ok(());
+        }
+    };
+    // Subscribe before the welcome: everything said after the client has
+    // seen it reaches this player.
+    let mut map_events = {
+        let room = game.room.lock().await;
+        Some(room.events.subscribe())
+    };
+    write(
+        send,
+        &S2c::Welcome {
+            x: position.0,
+            y: position.1,
+        },
+    )
+    .await?;
+    let mut player = DemoSession {
+        game: game.clone(),
+        name: name.clone(),
+        position,
+        next_save: game.clock.now() + AUTOSAVE,
+    };
+    let result = engine_session::drive(
+        &mut player,
+        send,
+        &mut map_events,
+        Sources {
+            frames,
+            events: &mut NoMail,
+            takeover: &NoTakeover,
+            clock: game.clock.as_ref(),
+            idle: IDLE_LIMIT,
+        },
+    )
+    .await;
+    let saved = save(game, &name, player.position).await;
+    game.room.lock().await.online.remove(&name);
+    result?;
+    saved
+}
+
+/// Log in, creating the player on first use. The inner error is a refusal
+/// for the client.
+async fn login(
+    game: &Game,
+    name: &str,
+    password: &str,
+) -> Result<std::result::Result<(i32, i32), String>> {
+    if name.is_empty() || name.len() > 16 || password.is_empty() {
+        return Ok(Err("name and password are required".into()));
+    }
+    let (storage_url, owned_name, owned_password) = (
+        game.storage_url.clone(),
+        name.to_owned(),
+        password.to_owned(),
+    );
+    let checked = tokio::task::spawn_blocking(move || -> Result<Option<(i32, i32)>> {
+        let connection = engine_persist::sqlite::connect(&storage_url, &SCHEMA)?;
+        let stored: Option<(String, i32, i32)> = connection
+            .query_row(
+                "SELECT password, x, y FROM players WHERE name = ?1",
+                [&owned_name],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .ok();
+        match stored {
+            None => {
+                let start = (GRID / 2, GRID / 2);
+                connection.execute(
+                    "INSERT INTO players (name, password, x, y) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![
+                        owned_name,
+                        engine_persist::password::hash(&owned_password)?,
+                        start.0,
+                        start.1
+                    ],
+                )?;
+                Ok(Some(start))
+            }
+            Some((hash, x, y)) => Ok(matches!(
+                engine_persist::password::check(&hash, &owned_password),
+                engine_persist::password::Check::Match
+            )
+            .then_some((x, y))),
+        }
+    })
+    .await??;
+    let Some(position) = checked else {
+        return Ok(Err("wrong password".into()));
+    };
+    let mut room = game.room.lock().await;
+    if room.online.contains_key(name) {
+        return Ok(Err("already online".into()));
+    }
+    room.online.insert(name.to_owned(), position);
+    Ok(Ok(position))
+}
+
+async fn save(game: &Game, name: &str, position: (i32, i32)) -> Result<()> {
+    let (storage_url, name) = (game.storage_url.clone(), name.to_owned());
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let connection = engine_persist::sqlite::connect(&storage_url, &SCHEMA)?;
+        connection.execute(
+            "UPDATE players SET x = ?2, y = ?3 WHERE name = ?1",
+            rusqlite::params![name, position.0, position.1],
+        )?;
+        Ok(())
+    })
+    .await?
+}
+
+/// demo-grid has no private mailbox and no takeover.
+struct NoMail;
+
+impl EventSource for NoMail {
+    type Event = ();
+
+    async fn recv(&mut self) -> Option<()> {
+        std::future::pending().await
+    }
+}
+
+struct NoTakeover;
+
+impl Signal for NoTakeover {
+    async fn wait(&self) {
+        std::future::pending().await
+    }
+}
+
+/// One connected player.
+struct DemoSession {
+    game: Game,
+    name: String,
+    position: (i32, i32),
+    next_save: Instant,
+}
+
+impl SessionHandler for DemoSession {
+    type MapEvent = S2c;
+    type Event = ();
+
+    async fn before_event(&mut self, _io: &mut Io<'_, S2c>) -> Result<()> {
+        Ok(())
+    }
+
+    async fn timers(&mut self) -> Vec<Timer> {
+        vec![Timer::simulation(Some(self.next_save))]
+    }
+
+    async fn on_takeover(&mut self, _io: &mut Io<'_, S2c>) -> Flow {
+        Flow::Leave
+    }
+
+    async fn on_frame(&mut self, _io: &mut Io<'_, S2c>, frame: Vec<u8>) -> Flow {
+        let Ok(message) = C2s::decode(&frame) else {
+            return Flow::Leave;
+        };
+        let event = match message {
+            C2s::Say { text } => S2c::Said {
+                name: self.name.clone(),
+                text,
+            },
+            C2s::Move { dx, dy } => {
+                let x = (self.position.0 + i32::from(dx)).clamp(0, GRID - 1);
+                let y = (self.position.1 + i32::from(dy)).clamp(0, GRID - 1);
+                self.position = (x, y);
+                let mut room = self.game.room.lock().await;
+                room.online.insert(self.name.clone(), self.position);
+                S2c::Moved {
+                    name: self.name.clone(),
+                    x,
+                    y,
+                }
+            }
+            C2s::Quit => return Flow::Leave,
+            C2s::Login { .. } => return Flow::Continue,
+        };
+        // Everyone online sees it, this player included, through the map
+        // channel, so every client observes one order.
+        let _ = self.game.room.lock().await.events.send(event);
+        Flow::Continue
+    }
+
+    async fn on_event(&mut self, _io: &mut Io<'_, S2c>, _event: ()) -> Flow {
+        Flow::Continue
+    }
+
+    async fn on_map_event(&mut self, io: &mut Io<'_, S2c>, event: S2c) -> Flow {
+        io.send.push(event.encode());
+        Flow::Continue
+    }
+
+    async fn on_timer(&mut self, _io: &mut Io<'_, S2c>, _index: usize) -> Flow {
+        self.next_save = self.game.clock.now() + AUTOSAVE;
+        if let Err(error) = save(&self.game, &self.name, self.position).await {
+            tracing::warn!("demo autosave failed: {error:#}");
+        }
+        Flow::Continue
+    }
+
+    fn on_idle(&mut self, idle: Duration) {
+        tracing::info!("{} was silent for {} s", self.name, idle.as_secs());
+    }
+
+    async fn on_heartbeat(&mut self, io: &mut Io<'_, S2c>, sequence: u32) -> Flow {
+        io.send.push(S2c::Heartbeat { sequence }.encode());
+        Flow::Continue
+    }
+}
