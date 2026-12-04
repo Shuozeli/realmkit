@@ -477,3 +477,22 @@ async fn peaks_record_the_longest_hold_and_wait_of_a_period() {
     assert_eq!(next.hold, Duration::ZERO);
     assert_eq!(next.wait, Duration::ZERO);
 }
+
+#[tokio::test]
+async fn after_each_runs_after_every_lease_and_job() {
+    // Arrange: the hook counts into the state itself.
+    fn count(state: &mut Vec<u32>) {
+        state.push(0);
+    }
+    let owner = Owner::<Vec<u32>, ()>::passive_with(Vec::new(), "after-each", Some(count));
+
+    // Act: one lease, then (once started) one job.
+    drop(owner.lease().await);
+    let _task = owner.start(None).unwrap();
+    owner.run(|_, _| ()).await.unwrap();
+    let seen = owner.run(|state, _| state.len()).await.unwrap();
+
+    // Assert: after the lease and the first job; the reading job runs
+    // before its own hook.
+    assert_eq!(seen, 2);
+}

@@ -184,6 +184,8 @@ pub struct Options<S, K> {
     pub tick: Option<Tick<S, K>>,
     /// Names the owner in logs.
     pub name: String,
+    /// Game code run on the state after every job, tick and lease.
+    pub after_each: Option<fn(&mut S)>,
 }
 
 impl<S, K> Options<S, K> {
@@ -193,6 +195,7 @@ impl<S, K> Options<S, K> {
             slow_job: Duration::from_millis(50),
             tick: None,
             name: name.into(),
+            after_each: None,
         }
     }
 }
@@ -218,10 +221,16 @@ struct Shared<S, K> {
     passive: AtomicBool,
     /// A passive owner's queue, until [`Owner::start`] hands it to a task.
     inbox: std::sync::Mutex<Option<mpsc::Receiver<Message<S, K>>>>,
+    /// Game code run on the state after every job, tick and lease.
+    after_each: Option<fn(&mut S)>,
 }
 
 impl<S, K> Shared<S, K> {
-    fn new(state: S, inbox: Option<mpsc::Receiver<Message<S, K>>>) -> Arc<Self> {
+    fn new(
+        state: S,
+        inbox: Option<mpsc::Receiver<Message<S, K>>>,
+        after_each: Option<fn(&mut S)>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             slot: Mutex::new(Slot {
                 state,
@@ -235,6 +244,7 @@ impl<S, K> Shared<S, K> {
             released: Notify::new(),
             passive: AtomicBool::new(inbox.is_some()),
             inbox: std::sync::Mutex::new(inbox),
+            after_each,
         })
     }
 }
@@ -270,6 +280,9 @@ impl<S, K> std::ops::DerefMut for Lease<'_, S, K> {
 impl<S, K> Drop for Lease<'_, S, K> {
     fn drop(&mut self) {
         let owner = self.owner;
+        if let Some(after) = owner.shared.after_each {
+            after(&mut self.guard.state);
+        }
         owner.stats.leases.fetch_add(1, Ordering::Relaxed);
         record(
             &owner.stats,
@@ -324,7 +337,7 @@ where
     pub fn spawn(state: S, options: Options<S, K>) -> (Self, JoinHandle<S>) {
         let (queue, inbox) = mpsc::channel(options.capacity.max(1));
         let stats = Arc::new(Stats::default());
-        let shared = Shared::new(state, None);
+        let shared = Shared::new(state, None, options.after_each);
         let (name, slow_job) = (Arc::from(options.name.as_str()), options.slow_job);
         let first_frame = options.tick.as_ref().map(|tick| tick.clock.now());
         let task = tokio::spawn(run_owner(
@@ -350,12 +363,19 @@ where
     /// ([`OwnerError::Stopped`]) until [`Self::start`]. It needs no runtime
     /// to be created.
     pub fn passive(state: S, name: &str) -> Self {
+        Self::passive_with(state, name, None)
+    }
+
+    /// [`Self::passive`] with `after_each` run on the state after every job,
+    /// tick and lease, while the owner still holds it (for example to deliver
+    /// what that work queued).
+    pub fn passive_with(state: S, name: &str, after_each: Option<fn(&mut S)>) -> Self {
         let defaults = Options::<S, K>::named(name);
         let (queue, inbox) = mpsc::channel(defaults.capacity);
         Self {
             queue,
             stats: Arc::new(Stats::default()),
-            shared: Shared::new(state, Some(inbox)),
+            shared: Shared::new(state, Some(inbox), after_each),
             name: Arc::from(name),
             slow_job: defaults.slow_job,
         }
@@ -379,6 +399,7 @@ where
             slow_job: self.slow_job,
             tick,
             name: self.name.to_string(),
+            after_each: None,
         };
         let first_frame = options.tick.as_ref().map(|tick| tick.clock.now());
         let task = tokio::spawn(run_owner(
@@ -547,6 +568,9 @@ where
                         }
                         let started = Instant::now();
                         (frame.run)(state, ctx, Frame { due, next, dropped });
+                        if let Some(after) = shared.after_each {
+                            after(state);
+                        }
                         ctx.tick += 1;
                         stats.ticks.fetch_add(1, Ordering::Relaxed);
                         record(&stats, &name, "tick", started, slow_job);
@@ -571,6 +595,9 @@ where
                 }
             }
             Message::Wake => {}
+        }
+        if let Some(after) = shared.after_each {
+            after(state);
         }
         settle(
             state,
