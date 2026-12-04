@@ -63,7 +63,9 @@ fn the_pump_sends_binary_messages_and_refuses_text() {
     let pump = fs::read_to_string(engine_root().join("net/src/liveness.rs")).expect("read pump");
 
     // Act
-    let binary_sends = pump.matches("send_frame(&mut socket, &limits, data)").count();
+    let binary_sends = pump
+        .matches("send_frame(&mut socket, &limits, data)")
+        .count();
 
     // Assert
     assert!(pump.contains("send_bounded(socket, limits, Message::Binary(message))"));

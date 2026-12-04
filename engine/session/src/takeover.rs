@@ -245,10 +245,16 @@ mod tests {
         });
 
         // Act
-        let outcome = escalate(&[takeover.clone()], Reason::Takeover, GRACE, GRACE, || {
-            let held = Arc::clone(&held);
-            async move { held.load(Ordering::SeqCst) }
-        })
+        let outcome = escalate(
+            std::slice::from_ref(&takeover),
+            Reason::Takeover,
+            GRACE,
+            GRACE,
+            || {
+                let held = Arc::clone(&held);
+                async move { held.load(Ordering::SeqCst) }
+            },
+        )
         .await;
 
         // Assert
@@ -268,10 +274,16 @@ mod tests {
         });
 
         // Act
-        let outcome = escalate(&[takeover.clone()], Reason::Takeover, GRACE, GRACE, || {
-            let held = Arc::clone(&held);
-            async move { held.load(Ordering::SeqCst) }
-        })
+        let outcome = escalate(
+            std::slice::from_ref(&takeover),
+            Reason::Takeover,
+            GRACE,
+            GRACE,
+            || {
+                let held = Arc::clone(&held);
+                async move { held.load(Ordering::SeqCst) }
+            },
+        )
         .await;
 
         // Assert

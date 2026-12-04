@@ -86,10 +86,16 @@ async fn a_client_without_the_envelope_gets_the_notice_and_a_close() {
     let (mut client, _) = tokio_tungstenite::connect_async(url).await.unwrap();
 
     // Act
-    client.send(Message::Binary(vec![1, 2, 3].into())).await.unwrap();
+    client
+        .send(Message::Binary(vec![1, 2, 3].into()))
+        .await
+        .unwrap();
 
     // Assert
-    assert_eq!(next(&mut client).await, Message::Binary(b"please update".to_vec().into()));
+    assert_eq!(
+        next(&mut client).await,
+        Message::Binary(b"please update".to_vec().into())
+    );
     match next(&mut client).await {
         Message::Close(Some(frame)) => assert_eq!(u16::from(frame.code), PLAIN_REFUSED_CLOSE_CODE),
         other => panic!("expected a close, got {other:?}"),
@@ -125,8 +131,14 @@ async fn a_game_that_serves_plain_clients_still_does() {
     let (mut client, _) = tokio_tungstenite::connect_async(url).await.unwrap();
 
     // Act
-    client.send(Message::Binary(vec![1, 2, 3].into())).await.unwrap();
+    client
+        .send(Message::Binary(vec![1, 2, 3].into()))
+        .await
+        .unwrap();
 
     // Assert
-    assert_eq!(next(&mut client).await, Message::Binary(vec![1, 2, 3].into()));
+    assert_eq!(
+        next(&mut client).await,
+        Message::Binary(vec![1, 2, 3].into())
+    );
 }

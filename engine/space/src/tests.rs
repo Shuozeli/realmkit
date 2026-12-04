@@ -166,7 +166,7 @@ fn known_sets_always_match_what_each_viewer_sees() {
     let keys: Vec<u32> = (0..12).collect();
     for &key in &keys {
         let at = Point::new(next(60) - 30, next(40) - 20);
-        space.enter(key, at, key % 3 != 0);
+        space.enter(key, at, !key.is_multiple_of(3));
     }
 
     // Act
@@ -177,7 +177,11 @@ fn known_sets_always_match_what_each_viewer_sees() {
                 space.leave(&key);
             }
             1 => {
-                space.enter(key, Point::new(next(60) - 30, next(40) - 20), key % 3 != 0);
+                space.enter(
+                    key,
+                    Point::new(next(60) - 30, next(40) - 20),
+                    !key.is_multiple_of(3),
+                );
             }
             _ => {
                 if let Some(at) = space.position(&key) {

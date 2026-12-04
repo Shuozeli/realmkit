@@ -94,10 +94,7 @@ async fn released_jobs_run_in_arrival_order() {
     }
 
     // Act
-    let state = owner
-        .run_for("乙", |_, ctx| ctx.release(&"甲"))
-        .await
-        .map(|()| ());
+    let state = owner.run_for("乙", |_, ctx| ctx.release(&"甲")).await;
     let seen = owner.run(|state, _| state.clone()).await.unwrap();
 
     // Assert

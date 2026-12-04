@@ -161,8 +161,11 @@ pub struct Tick<S, K> {
     /// the pacing's tolerance: for a controlled clock that jumps ahead,
     /// where each frame of the jump is expected to run.
     pub replay: bool,
-    pub run: Box<dyn FnMut(&mut S, &mut Ctx<S, K>, Frame) + Send>,
+    pub run: TickFn<S, K>,
 }
+
+/// What a [`Tick`] runs every frame.
+pub type TickFn<S, K> = Box<dyn FnMut(&mut S, &mut Ctx<S, K>, Frame) + Send>;
 
 /// The frame a tick runs for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
