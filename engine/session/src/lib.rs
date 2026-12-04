@@ -166,15 +166,17 @@ impl<M: Encode> Outbox<M> {
 }
 
 /// What a handler call may use: the [`Outbox`] for messages to the client
-/// and the subscription to the current map's events, which a handler
-/// replaces when the player changes map.
+/// and the source of the current map's events
+/// ([`SessionHandler::MapEvents`]), which a handler replaces when the
+/// player changes map.
 pub struct Io<'a, Out, Map> {
     pub send: &'a mut Outbox<Out>,
-    pub map_events: &'a mut Option<broadcast::Receiver<Map>>,
+    pub map_events: &'a mut Option<Map>,
 }
 
 /// The [`Io`] of a [`SessionHandler`].
-pub type HandlerIo<'a, H> = Io<'a, <H as SessionHandler>::Message, <H as SessionHandler>::MapEvent>;
+pub type HandlerIo<'a, H> =
+    Io<'a, <H as SessionHandler>::Message, <H as SessionHandler>::MapEvents>;
 
 /// Inbound client frames. `None` or an error ends the session.
 pub trait FrameSource: Send {
@@ -197,10 +199,42 @@ impl FrameSource for mpsc::UnboundedReceiver<Vec<u8>> {
     }
 }
 
-/// A session's own mailbox (events addressed to this player).
+/// A session's own mailbox (events addressed to this player), or the
+/// events of the map it is on. `None` means the source is closed.
 pub trait EventSource: Send {
     type Event: Send;
     fn recv(&mut self) -> impl Future<Output = Option<Self::Event>> + Send;
+}
+
+/// A tokio broadcast channel as a map's event source, for a game that
+/// publishes map events to every subscriber. A subscriber that fell behind
+/// skips what it lost (logged) and goes on with the next event.
+impl<T: Clone + Send> EventSource for broadcast::Receiver<T> {
+    type Event = T;
+
+    async fn recv(&mut self) -> Option<T> {
+        loop {
+            match broadcast::Receiver::recv(self).await {
+                Ok(event) => return Some(event),
+                Err(broadcast::error::RecvError::Lagged(lost)) => {
+                    tracing::warn!(lost, "map events lost by a slow session");
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+}
+
+/// A source that never yields: for a game that sends everything to the
+/// player's own mailbox and has no map channel.
+pub struct NoEvents<T>(std::marker::PhantomData<fn() -> T>);
+
+impl<T: Send> EventSource for NoEvents<T> {
+    type Event = T;
+
+    async fn recv(&mut self) -> Option<T> {
+        std::future::pending().await
+    }
 }
 
 /// A one-shot style notification such as "a newer login took over".
@@ -212,7 +246,10 @@ pub trait Signal: Sync {
 pub trait SessionHandler: Send {
     /// What the handlers queue for the client; the driver encodes it.
     type Message: Encode;
-    type MapEvent: Clone + Send + 'static;
+    type MapEvent: Send + 'static;
+    /// Where the current map's events come from (a broadcast subscription,
+    /// or [`NoEvents`] when everything goes to the player's mailbox).
+    type MapEvents: EventSource<Event = Self::MapEvent>;
     type Event: Send;
 
     /// Runs before every wait.
@@ -270,7 +307,7 @@ pub struct Sources<'a, F, E, T> {
 pub async fn drive<W, H, F, E, T>(
     handler: &mut H,
     send: &mut W,
-    map_events: &mut Option<broadcast::Receiver<H::MapEvent>>,
+    map_events: &mut Option<H::MapEvents>,
     sources: Sources<'_, F, E, T>,
 ) -> Result<()>
 where
@@ -317,9 +354,9 @@ where
             _ = takeover.wait() => Woke::Takeover,
             frame = frames.next_frame() => Woke::Frame(frame),
             Some(event) = events.recv() => Woke::Event(event),
-            Some(Ok(event)) = async {
+            Some(event) = async {
                 match io.map_events.as_mut() {
-                    Some(rx) => Some(rx.recv().await),
+                    Some(source) => source.recv().await,
                     None => None,
                 }
             } => Woke::Map(event),

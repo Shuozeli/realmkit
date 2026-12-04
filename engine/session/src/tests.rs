@@ -15,9 +15,13 @@ struct Recorder {
 impl SessionHandler for Recorder {
     type Message = Vec<u8>;
     type MapEvent = u32;
+    type MapEvents = broadcast::Receiver<u32>;
     type Event = &'static str;
 
-    async fn before_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>) -> Result<()> {
+    async fn before_event(
+        &mut self,
+        _io: &mut Io<'_, Vec<u8>, broadcast::Receiver<u32>>,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -25,12 +29,16 @@ impl SessionHandler for Recorder {
         self.timers.clone()
     }
 
-    async fn on_takeover(&mut self, _io: &mut Io<'_, Vec<u8>, u32>) -> Flow {
+    async fn on_takeover(&mut self, _io: &mut Io<'_, Vec<u8>, broadcast::Receiver<u32>>) -> Flow {
         self.calls.push("takeover".into());
         Flow::Leave
     }
 
-    async fn on_frame(&mut self, io: &mut Io<'_, Vec<u8>, u32>, frame: Vec<u8>) -> Flow {
+    async fn on_frame(
+        &mut self,
+        io: &mut Io<'_, Vec<u8>, broadcast::Receiver<u32>>,
+        frame: Vec<u8>,
+    ) -> Flow {
         io.send.push(frame.clone());
         self.calls.push(format!("frame {}", frame[0]));
         let frames = self
@@ -45,17 +53,29 @@ impl SessionHandler for Recorder {
         }
     }
 
-    async fn on_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, event: &'static str) -> Flow {
+    async fn on_event(
+        &mut self,
+        _io: &mut Io<'_, Vec<u8>, broadcast::Receiver<u32>>,
+        event: &'static str,
+    ) -> Flow {
         self.calls.push(format!("event {event}"));
         Flow::Continue
     }
 
-    async fn on_map_event(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, event: u32) -> Flow {
+    async fn on_map_event(
+        &mut self,
+        _io: &mut Io<'_, Vec<u8>, broadcast::Receiver<u32>>,
+        event: u32,
+    ) -> Flow {
         self.calls.push(format!("map {event}"));
         Flow::Continue
     }
 
-    async fn on_timer(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, index: usize) -> Flow {
+    async fn on_timer(
+        &mut self,
+        _io: &mut Io<'_, Vec<u8>, broadcast::Receiver<u32>>,
+        index: usize,
+    ) -> Flow {
         self.calls.push(format!("timer {index}"));
         self.timers[index].at = None;
         if self.timers.iter().all(|timer| timer.at.is_none()) {
@@ -69,7 +89,11 @@ impl SessionHandler for Recorder {
         self.calls.push(format!("idle {}", idle.as_secs()));
     }
 
-    async fn on_heartbeat(&mut self, _io: &mut Io<'_, Vec<u8>, u32>, _sequence: u32) -> Flow {
+    async fn on_heartbeat(
+        &mut self,
+        _io: &mut Io<'_, Vec<u8>, broadcast::Receiver<u32>>,
+        _sequence: u32,
+    ) -> Flow {
         self.calls.push("heartbeat".into());
         Flow::Continue
     }
@@ -413,4 +437,25 @@ fn appending_an_outbox_keeps_both_orders_and_empties_the_source() {
     // Assert
     assert_eq!(first.messages(), [1, 2, 3]);
     assert!(second.is_empty());
+}
+
+#[tokio::test]
+async fn a_lagging_map_subscriber_skips_what_it_lost() {
+    // Arrange: a two-event channel that four events overran.
+    let (map_tx, mut map_rx) = broadcast::channel(2);
+    for event in 1..=4u32 {
+        map_tx.send(event).unwrap();
+    }
+
+    // Act
+    let first = EventSource::recv(&mut map_rx).await;
+    drop(map_tx);
+    let rest = (
+        EventSource::recv(&mut map_rx).await,
+        EventSource::recv(&mut map_rx).await,
+    );
+
+    // Assert: 1 and 2 were lost; a closed channel ends the source.
+    assert_eq!(first, Some(3));
+    assert_eq!(rest, (Some(4), None));
 }

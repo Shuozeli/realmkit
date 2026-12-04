@@ -37,7 +37,7 @@ use engine_session::{
 };
 use engine_space::{Changes, Interest, Point, View};
 use protocol::{C2s, S2c};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 /// The grid is `GRID` cells wide and tall.
 pub const GRID: i32 = 32;
@@ -355,7 +355,7 @@ async fn session(
         position,
         next_save: game.clock.now() + AUTOSAVE,
     };
-    let mut no_map_channel: Option<broadcast::Receiver<S2c>> = None;
+    let mut no_map_channel = None;
     let result = engine_session::drive(
         &mut player,
         send,
@@ -490,6 +490,8 @@ impl Encode for S2c {
 impl SessionHandler for DemoSession {
     type Message = S2c;
     type MapEvent = S2c;
+    /// No map channel: the room sends everything to the player's mailbox.
+    type MapEvents = engine_session::NoEvents<S2c>;
     type Event = S2c;
 
     async fn before_event(&mut self, _io: &mut HandlerIo<'_, Self>) -> Result<()> {
