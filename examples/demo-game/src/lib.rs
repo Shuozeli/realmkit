@@ -1,10 +1,10 @@
 //! demo-grid: the engine's second game.
 //!
 //! Players log in with a name and a password (a new name creates the
-//! player), chat with everyone online, and walk on a 32 × 32 grid. Each
-//! position is queued for the game's SQLite file every few seconds and
-//! written when the player leaves, so a reconnect continues where it
-//! stopped.
+//! player; commands before it are ignored), chat with everyone online, and
+//! walk on a 32 × 32 grid. Each position is queued for the game's SQLite
+//! file every few seconds and written when the player leaves, so a
+//! reconnect continues where it stopped.
 //!
 //! It uses only the engine crates: `engine-net` for the WebSocket link, the
 //! Origin allowlist and the no-JSON contract; `engine-session` for each
@@ -28,7 +28,8 @@ use axum::Router;
 use engine_clock::SharedSimulationClock;
 use engine_persist::sqlite::Schema;
 use engine_persist::write_behind::{Batch, WriteBehind, Written};
-use engine_session::commands::{Domain, Phase, Phases, Registry, Route};
+use engine_session::commands::{Domain, Phase, Phases, Registry};
+use engine_session::lobby::{Admitted, LoginStep, SelectStep};
 use engine_session::{
     Encode, EventSource, Flow, HandlerIo, SessionHandler, Signal, Sources, Timer,
 };
@@ -67,7 +68,7 @@ static COMMANDS: std::sync::LazyLock<Registry<()>> = std::sync::LazyLock::new(||
 });
 
 fn allowed(message: &C2s, phase: Phase) -> bool {
-    matches!(COMMANDS.route(message.name(), phase), Route::Run(_))
+    engine_session::lobby::allowed(&COMMANDS, message.name(), phase).is_some()
 }
 
 /// Who is online and the channel every player's events go out on.
@@ -192,32 +193,80 @@ async fn write(send: &mut engine_net::connection::FrameWriter, message: &S2c) ->
     Ok(())
 }
 
+/// demo-grid's login on the engine's lobby loop: a `Login` command logs in
+/// (creating the player on first use) and enters the world at once; there is
+/// no character select. Other commands before it are ignored.
+struct DemoLobby<'a> {
+    game: &'a Game,
+    send: &'a mut engine_net::connection::FrameWriter,
+    frames: &'a mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    deadline: tokio::time::Instant,
+}
+
+impl engine_session::lobby::Lobby for DemoLobby<'_> {
+    type Command = C2s;
+    type Handler = ();
+    type Account = String;
+    type Selection = (i32, i32);
+
+    async fn next_frame(&mut self) -> Result<Vec<u8>> {
+        tokio::time::timeout_at(self.deadline, self.frames.recv())
+            .await
+            .context("no login in time")?
+            .context("closed before login")
+    }
+
+    fn decode(&mut self, frame: &[u8]) -> Result<C2s> {
+        C2s::decode(frame)
+    }
+
+    fn name(command: &C2s) -> &'static str {
+        command.name()
+    }
+
+    async fn login(
+        &mut self,
+        _handler: (),
+        command: C2s,
+        _frame: &[u8],
+    ) -> Result<LoginStep<String, (i32, i32)>> {
+        let C2s::Login { name, password } = command else {
+            return Ok(LoginStep::Continue);
+        };
+        match login(self.game, &name, &password).await? {
+            Ok(position) => Ok(LoginStep::Entered(name, position)),
+            Err(reason) => {
+                write(self.send, &S2c::Refused { reason }).await?;
+                Ok(LoginStep::Leave)
+            }
+        }
+    }
+
+    async fn select(
+        &mut self,
+        _name: &String,
+        _handler: (),
+        _command: C2s,
+    ) -> Result<SelectStep<(i32, i32)>> {
+        // `Entered` skips character select.
+        Ok(SelectStep::Leave)
+    }
+}
+
 async fn session(
     game: &Game,
     send: &mut engine_net::connection::FrameWriter,
     frames: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 ) -> Result<()> {
-    let first = tokio::time::timeout(LOGIN_TIMEOUT, frames.recv())
-        .await
-        .context("no login in time")?
-        .context("closed before login")?;
-    let first = C2s::decode(&first)?;
-    let (true, C2s::Login { name, password }) = (allowed(&first, Phase::Login), first) else {
-        write(
-            send,
-            &S2c::Refused {
-                reason: "log in first".into(),
-            },
-        )
-        .await?;
-        return Ok(());
+    let mut lobby = DemoLobby {
+        game,
+        send: &mut *send,
+        frames: &mut *frames,
+        deadline: tokio::time::Instant::now() + LOGIN_TIMEOUT,
     };
-    let position = match login(game, &name, &password).await? {
-        Ok(position) => position,
-        Err(reason) => {
-            write(send, &S2c::Refused { reason }).await?;
-            return Ok(());
-        }
+    let (name, position) = match engine_session::lobby::run(&mut lobby, &COMMANDS).await? {
+        Admitted::Play(name, position) => (name, position),
+        Admitted::Left => return Ok(()),
     };
     // Subscribe before the welcome: everything said after the client has
     // seen it reaches this player.
