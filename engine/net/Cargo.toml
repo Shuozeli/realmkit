@@ -11,7 +11,4 @@ tokio        = { workspace = true }
 tracing      = { workspace = true }
 axum         = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
-flatbuffers  = "25.12.19"
-
-[build-dependencies]
-flatc-rs-build = { git = "https://github.com/Shuozeli/flatbuffers-rs.git", rev = "1b6556be363057dd5ae280e010d0c081bc5aafb1" }
+engine-wire  = { path = "../wire" }

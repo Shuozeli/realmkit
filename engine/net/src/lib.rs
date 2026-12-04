@@ -6,7 +6,9 @@
 pub mod connection;
 pub mod disconnect;
 pub mod endpoint;
-pub mod envelope;
+/// The wire envelope and the per-connection protocol (`engine-wire`),
+/// re-exported for servers.
+pub use engine_wire::{envelope, protocol};
 pub mod liveness;
 pub mod origin;
 pub mod serving;

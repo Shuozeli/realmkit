@@ -2,8 +2,9 @@
 //!
 //! A client that speaks the engine protocol sends every frame as a
 //! size-prefixed `engine.wire.Frame` with the file identifier "ENG1"; the
-//! game's own messages travel inside as opaque bytes. The connection pump
-//! ([`crate::liveness::pump`]) recognises such a client by its first frame,
+//! game's own messages travel inside as opaque bytes. A server's connection
+//! pump (`engine_net::liveness::pump`) recognises such a client by its first
+//! frame,
 //! unwraps what it sends, answers engine messages itself (the latency
 //! probe) and wraps every frame the game writes. A client whose first frame
 //! is a plain game frame keeps the plain protocol for the whole connection,
@@ -26,6 +27,10 @@ use generated::engine::wire as w;
 
 /// The file identifier of an engine frame.
 pub const IDENTIFIER: &str = "ENG1";
+
+/// The most bytes the envelope adds to a game frame; a reader that caps a
+/// game frame's size allows this much more for an engine frame.
+pub const MAX_OVERHEAD: usize = 64;
 
 /// One decoded engine frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +161,21 @@ mod tests {
         // Assert
         assert!(!is_engine_frame(&plain));
         assert_eq!(opened, None);
+    }
+
+    #[test]
+    fn the_envelope_adds_at_most_max_overhead_bytes() {
+        // Arrange
+        let sizes = (0..80).chain([1 << 10, (1 << 20) + 3]);
+
+        // Act
+        let largest = sizes
+            .map(|size| wrap_game(vec![7; size]).len() - size)
+            .max()
+            .unwrap();
+
+        // Assert
+        assert!(largest <= MAX_OVERHEAD, "{largest}");
     }
 
     #[test]

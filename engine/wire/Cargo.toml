@@ -1,0 +1,12 @@
+[package]
+name        = "engine-wire"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "Engine: the wire envelope (schema and codec), with no runtime dependencies, for servers and clients alike."
+
+[dependencies]
+flatbuffers = "25.12.19"
+
+[build-dependencies]
+flatc-rs-build = { git = "https://github.com/Shuozeli/flatbuffers-rs.git", rev = "1b6556be363057dd5ae280e010d0c081bc5aafb1" }

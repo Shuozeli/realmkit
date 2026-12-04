@@ -9,7 +9,9 @@ namespace engine.wire;
 
 file_identifier "ENG1";
 
-/// One message of the game, encoded by the game.
+/// One write of the game, as the game encoded it. The engine does not look
+/// inside: a write may hold several of the game's own frames (for example
+/// a batch that must arrive together), which the game's client splits.
 table GameMessage {
   payload: [ubyte];
 }

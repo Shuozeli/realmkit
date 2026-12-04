@@ -354,3 +354,43 @@ async fn an_engine_protocol_client_plays_inside_the_envelope() {
     ));
     assert_eq!(pong, Envelope::Pong(42));
 }
+
+#[tokio::test]
+async fn a_client_offering_the_engine_subprotocol_gets_the_envelope() {
+    // Arrange: a client that offers the subprotocol at the upgrade.
+    use engine_net::envelope::{wrap_game, Envelope};
+    use engine_net::protocol::SUBPROTOCOL;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let server = Server::start().await;
+    let mut request = format!("ws://{}/ws", server.address)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Sec-WebSocket-Protocol", SUBPROTOCOL.parse().unwrap());
+    let login = C2s::Login {
+        name: "协商玩家".into(),
+        password: "pw".into(),
+    };
+
+    // Act
+    let (mut client, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+    client
+        .send(Message::Binary(wrap_game(login.encode()).into()))
+        .await
+        .unwrap();
+    let welcome = next_engine(&mut client).await;
+
+    // Assert: the server agreed, and answers inside the envelope.
+    assert_eq!(
+        response.headers().get("Sec-WebSocket-Protocol").unwrap(),
+        SUBPROTOCOL
+    );
+    let Envelope::Game(welcome) = welcome else {
+        panic!("{welcome:?}");
+    };
+    assert!(matches!(
+        S2c::decode(&welcome).unwrap(),
+        S2c::Welcome { .. }
+    ));
+}
