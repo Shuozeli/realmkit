@@ -17,6 +17,12 @@
 //! An owner can also run a frame tick on the engine clock's pacing, keeps
 //! counts of what it ran, and warns when one job held the state too long.
 //! When the last handle is dropped the task ends and hands the state back.
+//!
+//! Code that cannot hand its work over as a `'static` job (it borrows the
+//! caller's own state) takes a [`Lease`] instead: exclusive access to the
+//! state, queued fairly with the jobs, released when the lease drops.
+//! [`Owner::lease_for`] waits while a key is gated, like [`Owner::run_for`].
+//! A passive owner ([`Owner::passive`]) has no task: it only grants leases.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -27,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use engine_clock::pacing::Pacing;
 use engine_clock::SharedSimulationClock;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex, MutexGuard, Notify};
 use tokio::task::JoinHandle;
 
 type Job<S, K> = Box<dyn FnOnce(&mut S, &mut Ctx<S, K>) + Send>;
@@ -97,6 +103,7 @@ impl std::error::Error for OwnerError {}
 pub struct Stats {
     jobs: AtomicU64,
     ticks: AtomicU64,
+    leases: AtomicU64,
     slowest_job_micros: AtomicU64,
 }
 
@@ -107,6 +114,10 @@ impl Stats {
 
     pub fn ticks(&self) -> u64 {
         self.ticks.load(Ordering::Relaxed)
+    }
+
+    pub fn leases(&self) -> u64 {
+        self.leases.load(Ordering::Relaxed)
     }
 
     /// The longest any job or tick held the state.
@@ -147,12 +158,102 @@ impl<S, K> Options<S, K> {
 enum Message<S, K> {
     Job(Job<S, K>),
     For(K, Job<S, K>),
+    /// A lease released a key or left follow-ups: run what waits for them.
+    Wake,
+}
+
+/// The state and its context, shared by the task and the leases.
+struct Slot<S, K> {
+    state: S,
+    ctx: Ctx<S, K>,
+}
+
+struct Shared<S, K> {
+    slot: Mutex<Slot<S, K>>,
+    /// Woken whenever a key is released, for [`Owner::lease_for`].
+    released: Notify,
+    passive: bool,
+}
+
+impl<S, K> Shared<S, K> {
+    fn new(state: S, passive: bool) -> Arc<Self> {
+        Arc::new(Self {
+            slot: Mutex::new(Slot {
+                state,
+                ctx: Ctx {
+                    gates: HashSet::new(),
+                    released: Vec::new(),
+                    after: Vec::new(),
+                    tick: 0,
+                },
+            }),
+            released: Notify::new(),
+            passive,
+        })
+    }
+}
+
+/// Exclusive access to an owner's state (see the module docs). Released
+/// when dropped.
+pub struct Lease<'a, S, K> {
+    guard: MutexGuard<'a, Slot<S, K>>,
+    owner: &'a Owner<S, K>,
+    taken: Instant,
+}
+
+impl<S, K> Lease<'_, S, K> {
+    /// The owner's context: gate or release keys while holding the lease.
+    pub fn ctx(&mut self) -> &mut Ctx<S, K> {
+        &mut self.guard.ctx
+    }
+}
+
+impl<S, K> std::ops::Deref for Lease<'_, S, K> {
+    type Target = S;
+    fn deref(&self) -> &S {
+        &self.guard.state
+    }
+}
+
+impl<S, K> std::ops::DerefMut for Lease<'_, S, K> {
+    fn deref_mut(&mut self) -> &mut S {
+        &mut self.guard.state
+    }
+}
+
+impl<S, K> Drop for Lease<'_, S, K> {
+    fn drop(&mut self) {
+        let owner = self.owner;
+        owner.stats.leases.fetch_add(1, Ordering::Relaxed);
+        record(
+            &owner.stats,
+            &owner.name,
+            "lease",
+            self.taken,
+            owner.slow_job,
+        );
+        let ctx = &mut self.guard.ctx;
+        if ctx.released.is_empty() && ctx.after.is_empty() {
+            return;
+        }
+        if owner.shared.passive {
+            // Nothing waits in a passive owner's queue; follow-ups need a task.
+            ctx.released.clear();
+            ctx.after.clear();
+        } else {
+            let _ = owner.queue.try_send(Message::Wake);
+        }
+        owner.shared.released.notify_waiters();
+    }
 }
 
 /// A handle to an owner.
 pub struct Owner<S, K = ()> {
     queue: mpsc::Sender<Message<S, K>>,
     stats: Arc<Stats>,
+    shared: Arc<Shared<S, K>>,
+    name: Arc<str>,
+    slow_job: Duration,
 }
 
 impl<S, K> Clone for Owner<S, K> {
@@ -160,6 +261,9 @@ impl<S, K> Clone for Owner<S, K> {
         Self {
             queue: self.queue.clone(),
             stats: Arc::clone(&self.stats),
+            shared: Arc::clone(&self.shared),
+            name: Arc::clone(&self.name),
+            slow_job: self.slow_job,
         }
     }
 }
@@ -174,8 +278,81 @@ where
     pub fn spawn(state: S, options: Options<S, K>) -> (Self, JoinHandle<S>) {
         let (queue, inbox) = mpsc::channel(options.capacity.max(1));
         let stats = Arc::new(Stats::default());
-        let task = tokio::spawn(run_owner(state, inbox, options, Arc::clone(&stats)));
-        (Self { queue, stats }, task)
+        let shared = Shared::new(state, false);
+        let (name, slow_job) = (Arc::from(options.name.as_str()), options.slow_job);
+        let task = tokio::spawn(run_owner(
+            Arc::clone(&shared),
+            inbox,
+            options,
+            Arc::clone(&stats),
+        ));
+        (
+            Self {
+                queue,
+                stats,
+                shared,
+                name,
+                slow_job,
+            },
+            task,
+        )
+    }
+
+    /// An owner without a task: it grants leases, and refuses jobs
+    /// ([`OwnerError::Stopped`]). It needs no runtime to be created.
+    pub fn passive(state: S, name: &str) -> Self {
+        let (queue, _) = mpsc::channel(1);
+        Self {
+            queue,
+            stats: Arc::new(Stats::default()),
+            shared: Shared::new(state, true),
+            name: Arc::from(name),
+            slow_job: Options::<S, K>::named(name).slow_job,
+        }
+    }
+
+    /// Wait for exclusive access to the state.
+    pub async fn lease(&self) -> Lease<'_, S, K> {
+        let guard = self.shared.slot.lock().await;
+        self.leased(guard)
+    }
+
+    /// Wait for exclusive access while `key` is not gated.
+    pub async fn lease_for(&self, key: &K) -> Lease<'_, S, K> {
+        loop {
+            let released = self.shared.released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            let guard = self.shared.slot.lock().await;
+            if !guard.ctx.gates.contains(key) {
+                return self.leased(guard);
+            }
+            drop(guard);
+            released.await;
+        }
+    }
+
+    /// Exclusive access now, if nobody holds the state.
+    pub fn try_lease(&self) -> Option<Lease<'_, S, K>> {
+        self.shared
+            .slot
+            .try_lock()
+            .ok()
+            .map(|guard| self.leased(guard))
+    }
+
+    /// Exclusive access from synchronous code outside the runtime.
+    pub fn blocking_lease(&self) -> Lease<'_, S, K> {
+        let guard = self.shared.slot.blocking_lock();
+        self.leased(guard)
+    }
+
+    fn leased<'a>(&'a self, guard: MutexGuard<'a, Slot<S, K>>) -> Lease<'a, S, K> {
+        Lease {
+            guard,
+            owner: self,
+            taken: Instant::now(),
+        }
     }
 
     pub fn stats(&self) -> &Stats {
@@ -240,7 +417,7 @@ struct Waiting<S, K> {
 }
 
 async fn run_owner<S, K>(
-    mut state: S,
+    shared: Arc<Shared<S, K>>,
     mut inbox: mpsc::Receiver<Message<S, K>>,
     options: Options<S, K>,
     stats: Arc<Stats>,
@@ -249,12 +426,6 @@ where
     S: Send + 'static,
     K: Hash + Eq + Clone + Send + 'static,
 {
-    let mut ctx = Ctx {
-        gates: HashSet::new(),
-        released: Vec::new(),
-        after: Vec::new(),
-        tick: 0,
-    };
     let mut waiting = Waiting::<S, K> {
         jobs: HashMap::new(),
     };
@@ -273,8 +444,10 @@ where
                     message = inbox.recv() => message,
                     () = frame.clock.sleep_until(due) => {
                         let frame = tick.as_mut().expect("tick is set");
+                        let mut guard = shared.slot.lock().await;
+                        let Slot { state, ctx } = &mut *guard;
                         let started = Instant::now();
-                        (frame.run)(&mut state, &mut ctx);
+                        (frame.run)(state, ctx);
                         ctx.tick += 1;
                         stats.ticks.fetch_add(1, Ordering::Relaxed);
                         record(&stats, &name, "tick", started, slow_job);
@@ -283,8 +456,7 @@ where
                             tracing::warn!(owner = %name, dropped, "owner tick fell behind; dropped frames");
                         }
                         deadline = Some(next);
-                        settle_after(&mut state, &mut ctx, &mut waiting, &stats, &name, slow_job);
-                        run_released(&mut state, &mut ctx, &mut waiting, &stats, &name, slow_job);
+                        settle(state, ctx, &mut waiting, &stats, &name, slow_job, &shared.released);
                         continue;
                     }
                 }
@@ -292,20 +464,53 @@ where
             _ => inbox.recv().await,
         };
         let Some(message) = message else { break };
+        let mut guard = shared.slot.lock().await;
+        let Slot { state, ctx } = &mut *guard;
         match message {
-            Message::Job(job) => run_job(&mut state, &mut ctx, job, &stats, &name, slow_job),
+            Message::Job(job) => run_job(state, ctx, job, &stats, &name, slow_job),
             Message::For(key, job) => {
                 if ctx.gates.contains(&key) {
                     waiting.jobs.entry(key).or_default().push_back(job);
                 } else {
-                    run_job(&mut state, &mut ctx, job, &stats, &name, slow_job);
+                    run_job(state, ctx, job, &stats, &name, slow_job);
                 }
             }
+            Message::Wake => {}
         }
-        settle_after(&mut state, &mut ctx, &mut waiting, &stats, &name, slow_job);
-        run_released(&mut state, &mut ctx, &mut waiting, &stats, &name, slow_job);
+        settle(
+            state,
+            ctx,
+            &mut waiting,
+            &stats,
+            &name,
+            slow_job,
+            &shared.released,
+        );
     }
-    state
+    drop(inbox);
+    match Arc::try_unwrap(shared) {
+        Ok(shared) => shared.slot.into_inner().state,
+        Err(_) => unreachable!("every handle is gone when the queue closes"),
+    }
+}
+
+/// After a job, tick or lease: place follow-ups, run what released keys
+/// let through, and wake leases waiting for a released key.
+fn settle<S, K: Hash + Eq + Clone>(
+    state: &mut S,
+    ctx: &mut Ctx<S, K>,
+    waiting: &mut Waiting<S, K>,
+    stats: &Stats,
+    name: &str,
+    slow_job: Duration,
+    released: &Notify,
+) {
+    settle_after(state, ctx, waiting, stats, name, slow_job);
+    let any_released = !ctx.released.is_empty();
+    run_released(state, ctx, waiting, stats, name, slow_job);
+    if any_released {
+        released.notify_waiters();
+    }
 }
 
 fn run_job<S, K>(

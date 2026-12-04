@@ -255,3 +255,88 @@ async fn stats_count_jobs_and_the_slowest_hold() {
     assert_eq!(owner.stats().jobs(), 1);
     assert!(owner.stats().slowest_job() >= Duration::from_millis(5));
 }
+
+#[tokio::test]
+async fn a_lease_changes_the_state_between_jobs() {
+    // Arrange
+    let (owner, _task) = owner();
+    owner.post(|state, _| state.push(1)).unwrap();
+
+    // Act
+    owner.run(|_, _| ()).await.unwrap();
+    owner.lease().await.push(2);
+    let seen = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert
+    assert_eq!(seen, [1, 2]);
+    assert_eq!(owner.stats().leases(), 1);
+}
+
+#[tokio::test]
+async fn a_lease_for_a_gated_key_waits_for_its_release() {
+    // Arrange: "甲" is gated (a commit in flight).
+    let (owner, _task) = owner();
+    owner.run(|_, ctx| ctx.gate("甲")).await.unwrap();
+    let waiting = {
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            owner.lease_for(&"甲").await.push(1);
+        })
+    };
+    tokio::task::yield_now().await;
+
+    // Act
+    let before = owner.lease().await.clone();
+    owner.run(|_, ctx| ctx.release(&"甲")).await.unwrap();
+    waiting.await.unwrap();
+    let after = owner.lease().await.clone();
+
+    // Assert
+    assert!(before.is_empty(), "the gated lease waited");
+    assert_eq!(after, [1]);
+}
+
+#[tokio::test]
+async fn releasing_a_key_in_a_lease_runs_the_jobs_waiting_for_it() {
+    // Arrange
+    let (owner, _task) = owner();
+    owner.run(|_, ctx| ctx.gate("甲")).await.unwrap();
+    owner.post_for("甲", |state, _| state.push(1)).unwrap();
+    owner.run(|_, _| ()).await.unwrap();
+
+    // Act
+    owner.lease().await.ctx().release(&"甲");
+    let seen = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert
+    assert_eq!(seen, [1]);
+}
+
+#[test]
+fn a_passive_owner_grants_leases_without_a_runtime_and_refuses_jobs() {
+    // Arrange
+    let owner = Owner::<Vec<u32>, &'static str>::passive(Vec::new(), "passive");
+
+    // Act
+    owner.blocking_lease().push(3);
+    let refused = owner.post(|state, _| state.push(4));
+
+    // Assert
+    assert_eq!(*owner.blocking_lease(), [3]);
+    assert_eq!(refused, Err(OwnerError::Stopped));
+}
+
+#[test]
+fn try_lease_fails_while_the_state_is_leased() {
+    // Arrange
+    let owner = Owner::<Vec<u32>, ()>::passive(Vec::new(), "busy");
+    let held = owner.blocking_lease();
+
+    // Act
+    let second = owner.try_lease();
+
+    // Assert
+    assert!(second.is_none());
+    drop(held);
+    assert!(owner.try_lease().is_some());
+}
