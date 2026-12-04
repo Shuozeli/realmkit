@@ -3,7 +3,7 @@ name        = "engine-persist"
 version     = "0.1.0"
 edition     = "2021"
 publish     = false
-description = "Engine: one local SQLite file with versioned migrations, password hashing and resume tokens."
+description = "Engine: one local SQLite file with versioned migrations, write-behind snapshots, password hashing and resume tokens."
 
 [dependencies]
 anyhow  = { workspace = true }
@@ -11,6 +11,8 @@ rand    = { workspace = true }
 sha2    = { workspace = true }
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
 argon2  = "=0.6.0"
+tokio   = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 uuid = { workspace = true }

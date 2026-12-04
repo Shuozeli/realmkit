@@ -2,13 +2,14 @@
 //!
 //! Players log in with a name and a password (a new name creates the
 //! player), chat with everyone online, and walk on a 32 × 32 grid. Each
-//! position is saved in the game's SQLite file every few seconds and when
-//! the player leaves, so a reconnect continues where it stopped.
+//! position is queued for the game's SQLite file every few seconds and
+//! written when the player leaves, so a reconnect continues where it
+//! stopped.
 //!
 //! It uses only the engine crates: `engine-net` for the WebSocket link, the
 //! Origin allowlist and the no-JSON contract; `engine-session` for each
-//! player's event loop; `engine-persist` for storage and password hashing;
-//! `engine-clock` for the autosave timer. If this game needs something the
+//! player's event loop; `engine-persist` for storage, write-behind saves and
+//! password hashing; `engine-clock` for the autosave timer. If this game needs something the
 //! engine does not offer, the engine is not generic enough yet.
 
 pub mod protocol;
@@ -25,6 +26,7 @@ use axum::routing::get;
 use axum::Router;
 use engine_clock::SharedSimulationClock;
 use engine_persist::sqlite::Schema;
+use engine_persist::write_behind::{Batch, WriteBehind, Written};
 use engine_session::{
     Encode, EventSource, Flow, HandlerIo, SessionHandler, Signal, Sources, Timer,
 };
@@ -60,7 +62,54 @@ struct Room {
 struct Game {
     room: Arc<Mutex<Room>>,
     storage_url: Arc<str>,
+    saves: WriteBehind<Positions>,
     clock: SharedSimulationClock,
+}
+
+/// Positions waiting to be written: the latest one per player.
+#[derive(Default)]
+struct Positions(HashMap<String, (i32, i32)>);
+
+impl Batch for Positions {
+    type Item = (String, (i32, i32));
+
+    fn absorb(&mut self, (name, position): Self::Item) {
+        self.0.insert(name, position);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// A position queued since the failed write is newer and wins.
+    fn requeue(&mut self, unwritten: Self) {
+        for (name, position) in unwritten.0 {
+            self.0.entry(name).or_insert(position);
+        }
+    }
+}
+
+/// Write `positions`; on failure all of them are retried.
+fn write_positions(storage_url: &str, positions: Positions) -> Written<Positions> {
+    let written = (|| -> Result<()> {
+        let mut connection = engine_persist::sqlite::connect(storage_url, &SCHEMA)?;
+        let transaction = connection.transaction()?;
+        for (name, (x, y)) in &positions.0 {
+            transaction.execute(
+                "UPDATE players SET x = ?2, y = ?3 WHERE name = ?1",
+                rusqlite::params![name, x, y],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
+    })();
+    match written {
+        Ok(()) => Written::done(Ok(())),
+        Err(error) => Written {
+            result: Err(format!("{error:#}")),
+            unwritten: positions,
+        },
+    }
 }
 
 /// The HTTP app: `/ws` only, behind the engine's no-JSON contract. Browser
@@ -68,12 +117,14 @@ struct Game {
 pub fn app(storage_url: &str, clock: SharedSimulationClock) -> Result<Router> {
     engine_persist::sqlite::connect(storage_url, &SCHEMA).context("open the demo save")?;
     let (events, _) = broadcast::channel(256);
+    let writer_url = storage_url.to_owned();
     let game = Game {
         room: Arc::new(Mutex::new(Room {
             online: HashMap::new(),
             events,
         })),
         storage_url: storage_url.into(),
+        saves: WriteBehind::start(move |positions| write_positions(&writer_url, positions)),
         clock,
     };
     let origins = Arc::new(engine_net::origin::Policy::parse("")?);
@@ -182,7 +233,10 @@ async fn session(
         },
     )
     .await;
-    let saved = save(game, &name, player.position).await;
+    // Leaving writes the position before the name is free again, so a
+    // reconnect always finds it.
+    game.saves.queue((name.clone(), player.position));
+    let saved = game.saves.flush().await;
     game.room.lock().await.online.remove(&name);
     result?;
     saved
@@ -241,19 +295,6 @@ async fn login(
     }
     room.online.insert(name.to_owned(), position);
     Ok(Ok(position))
-}
-
-async fn save(game: &Game, name: &str, position: (i32, i32)) -> Result<()> {
-    let (storage_url, name) = (game.storage_url.clone(), name.to_owned());
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        let connection = engine_persist::sqlite::connect(&storage_url, &SCHEMA)?;
-        connection.execute(
-            "UPDATE players SET x = ?2, y = ?3 WHERE name = ?1",
-            rusqlite::params![name, position.0, position.1],
-        )?;
-        Ok(())
-    })
-    .await?
 }
 
 /// demo-grid has no private mailbox and no takeover.
@@ -347,9 +388,7 @@ impl SessionHandler for DemoSession {
 
     async fn on_timer(&mut self, _io: &mut HandlerIo<'_, Self>, _index: usize) -> Flow {
         self.next_save = self.game.clock.now() + AUTOSAVE;
-        if let Err(error) = save(&self.game, &self.name, self.position).await {
-            tracing::warn!("demo autosave failed: {error:#}");
-        }
+        self.game.saves.queue((self.name.clone(), self.position));
         Flow::Continue
     }
 
