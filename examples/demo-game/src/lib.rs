@@ -32,6 +32,7 @@ use engine_persist::sqlite::Schema;
 use engine_persist::write_behind::{Batch, WriteBehind, Written};
 use engine_session::commands::{Domain, Phase, Phases, Registry};
 use engine_session::lobby::{Admitted, LoginStep, SelectStep};
+use engine_session::online::Online;
 use engine_session::{
     Encode, EventSource, Flow, HandlerIo, SessionHandler, Signal, Sources, Timer,
 };
@@ -83,11 +84,13 @@ fn allowed(message: &C2s, phase: Phase) -> bool {
     engine_session::lobby::allowed(&COMMANDS, message.name(), phase).is_some()
 }
 
-/// Who is online, and where (`engine_space::Interest`). The room sends
-/// every event to the players that see it, through their mailboxes; there
-/// is no channel everyone listens to.
+/// Who is online (`engine_session::online`: in this demo the account is the
+/// player's name, and a session's link is its mailbox), and where
+/// (`engine_space::Interest`). The room sends every event to the players
+/// that see it, through their mailboxes; there is no channel everyone
+/// listens to.
 struct Room {
-    online: HashMap<String, mpsc::UnboundedSender<S2c>>,
+    online: Online<mpsc::UnboundedSender<S2c>, ()>,
     space: Interest<String>,
     /// Life of each player in the room; it is not saved.
     life: HashMap<String, i32>,
@@ -95,7 +98,7 @@ struct Room {
 
 impl Room {
     fn send(&self, to: &str, message: S2c) {
-        if let Some(mail) = self.online.get(to) {
+        if let Some(mail) = self.online.linked.get(to) {
             let _ = mail.send(message);
         }
     }
@@ -257,7 +260,7 @@ pub fn app(storage_url: &str, clock: SharedSimulationClock) -> Result<Router> {
     let game = Game {
         room: Owner::spawn(
             Room {
-                online: HashMap::new(),
+                online: Online::default(),
                 space: Interest::new(VIEW),
                 life: HashMap::new(),
             },
@@ -450,7 +453,7 @@ async fn session(
     let leaving = name.clone();
     game.room
         .run(move |room, _| {
-            room.online.remove(&leaving);
+            room.online.linked.remove(&leaving);
             room.life.remove(&leaving);
             let changes = room.space.leave(&leaving);
             room.publish(changes, None);
@@ -511,11 +514,14 @@ async fn login(
     Ok(game
         .room
         .run(move |room, _| {
-            if room.online.contains_key(&name) {
+            let (mail, inbox) = mpsc::unbounded_channel();
+            if room
+                .online
+                .claim(&name, &name, String::new(), mail)
+                .is_err()
+            {
                 return Err("already online".to_owned());
             }
-            let (mail, inbox) = mpsc::unbounded_channel();
-            room.online.insert(name.clone(), mail);
             room.life.insert(name.clone(), MAX_LIFE);
             let changes = room
                 .space
@@ -599,7 +605,7 @@ impl SessionHandler for DemoSession {
                     .room
                     .run(move |room, _| {
                         let said = S2c::Said { name, text };
-                        for mail in room.online.values() {
+                        for mail in room.online.linked.values() {
                             let _ = mail.send(said.clone());
                         }
                     })

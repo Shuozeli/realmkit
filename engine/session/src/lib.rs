@@ -23,6 +23,7 @@
 
 pub mod commands;
 pub mod lobby;
+pub mod online;
 pub mod shutdown;
 pub mod takeover;
 
