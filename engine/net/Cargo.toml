@@ -3,7 +3,7 @@ name        = "engine-net"
 version     = "0.1.0"
 edition     = "2021"
 publish     = false
-description = "Engine: binary WebSocket link liveness, disconnect reasons, Origin allowlist and the no-JSON serving contract."
+description = "Engine: a game's WebSocket endpoint, the engine wire envelope, link liveness, disconnect reasons, Origin allowlist and the no-JSON serving contract."
 
 [dependencies]
 anyhow       = { workspace = true }
@@ -11,3 +11,7 @@ tokio        = { workspace = true }
 tracing      = { workspace = true }
 axum         = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
+flatbuffers  = "25.12.19"
+
+[build-dependencies]
+flatc-rs-build = { git = "https://github.com/Shuozeli/flatbuffers-rs.git", rev = "1b6556be363057dd5ae280e010d0c081bc5aafb1" }

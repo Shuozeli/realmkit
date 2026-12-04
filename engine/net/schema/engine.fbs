@@ -1,0 +1,36 @@
+// The engine's own wire messages (docs/design/engine-framework.md §4.6).
+//
+// A client that speaks the engine protocol sends and receives every frame
+// as a size-prefixed `Frame` carrying the file identifier "ENG1". A game's
+// messages travel inside it as opaque bytes (`GameMessage`); the engine
+// answers its own messages (the latency probe) without the game.
+
+namespace engine.wire;
+
+file_identifier "ENG1";
+
+/// One message of the game, encoded by the game.
+table GameMessage {
+  payload: [ubyte];
+}
+
+/// Latency probe from the client; the engine answers with `Pong`.
+table Ping {
+  nonce: uint32;
+}
+
+table Pong {
+  nonce: uint32;
+}
+
+union Message {
+  GameMessage,
+  Ping,
+  Pong,
+}
+
+table Frame {
+  message: Message;
+}
+
+root_type Frame;

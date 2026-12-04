@@ -6,6 +6,7 @@
 pub mod connection;
 pub mod disconnect;
 pub mod endpoint;
+pub mod envelope;
 pub mod liveness;
 pub mod origin;
 pub mod serving;

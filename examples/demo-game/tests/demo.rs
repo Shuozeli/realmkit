@@ -203,3 +203,60 @@ async fn a_browser_origin_is_refused_before_the_upgrade() {
         other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
     }
 }
+
+/// The next engine-envelope message from the server that is not a heartbeat.
+async fn next_engine(client: &mut Client) -> engine_net::envelope::Envelope {
+    use engine_net::envelope::{open, Envelope};
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("a server message in time")
+            .expect("open link")
+            .unwrap();
+        let Message::Binary(bytes) = frame else {
+            continue;
+        };
+        match open(&bytes).expect("an engine frame") {
+            Envelope::Game(game)
+                if matches!(S2c::decode(&game).unwrap(), S2c::Heartbeat { .. }) =>
+            {
+                continue
+            }
+            envelope => return envelope,
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_engine_protocol_client_plays_inside_the_envelope() {
+    // Arrange: a client that wraps every frame in the engine envelope.
+    use engine_net::envelope::{seal, wrap_game, Envelope};
+    let server = Server::start().await;
+    let mut client = server.connect().await;
+    let login = C2s::Login {
+        name: "信封玩家".into(),
+        password: "pw".into(),
+    };
+
+    // Act
+    client
+        .send(Message::Binary(wrap_game(login.encode()).into()))
+        .await
+        .unwrap();
+    let welcome = next_engine(&mut client).await;
+    client
+        .send(Message::Binary(seal(&Envelope::Ping(42)).into()))
+        .await
+        .unwrap();
+    let pong = next_engine(&mut client).await;
+
+    // Assert: game messages come back wrapped; the engine answers its ping.
+    let Envelope::Game(welcome) = welcome else {
+        panic!("{welcome:?}");
+    };
+    assert!(matches!(
+        S2c::decode(&welcome).unwrap(),
+        S2c::Welcome { .. }
+    ));
+    assert_eq!(pong, Envelope::Pong(42));
+}

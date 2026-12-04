@@ -153,6 +153,66 @@ async fn send_bounded(socket: &mut WebSocket, limits: &Limits, message: Message)
     }
 }
 
+/// The wire protocol of one connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    /// No frame from the client yet.
+    Undecided,
+    /// The game's own frames, as they are.
+    Plain,
+    /// Every frame inside the engine envelope (`crate::envelope`).
+    Engine,
+}
+
+/// What an inbound frame means for the pump.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Incoming {
+    /// Hand this game frame to the session.
+    Game(Vec<u8>),
+    /// Send this engine frame back (the answer to a ping).
+    Answer(Vec<u8>),
+    /// An engine message the pump does not act on.
+    Ignore,
+    /// An engine-protocol client sent something that is not an engine
+    /// frame: the link closes.
+    Malformed,
+}
+
+impl Protocol {
+    /// Classify an inbound frame; the client's first frame decides the
+    /// protocol for the rest of the connection.
+    pub fn incoming(&mut self, frame: &[u8]) -> Incoming {
+        if *self == Self::Undecided {
+            *self = if crate::envelope::is_engine_frame(frame) {
+                Self::Engine
+            } else {
+                Self::Plain
+            };
+        }
+        match self {
+            Self::Plain | Self::Undecided => Incoming::Game(frame.to_vec()),
+            Self::Engine => match crate::envelope::open(frame) {
+                Some(crate::envelope::Envelope::Game(game)) => Incoming::Game(game),
+                Some(crate::envelope::Envelope::Ping(nonce)) => Incoming::Answer(
+                    crate::envelope::seal(&crate::envelope::Envelope::Pong(nonce)),
+                ),
+                Some(crate::envelope::Envelope::Pong(_)) => Incoming::Ignore,
+                None => Incoming::Malformed,
+            },
+        }
+    }
+
+    /// An outbound game frame as this connection sends it. Before the
+    /// client's first frame it goes out plain: the games here only speak
+    /// after the client has.
+    pub fn outgoing(&self, frame: Vec<u8>) -> Vec<u8> {
+        match self {
+            Self::Engine => crate::envelope::wrap_game(frame),
+            Self::Plain | Self::Undecided => frame,
+        }
+    }
+}
+
 /// Relay queued outbound frames to the socket and inbound binary frames to
 /// the session until either side ends, the peer goes silent, or `close`.
 pub async fn pump(
@@ -166,11 +226,15 @@ pub async fn pump(
     let mut ping = tokio::time::interval_at(Instant::now() + limits.ping_every, limits.ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_heard = Instant::now();
+    // Whether the client speaks the engine envelope (`crate::envelope`),
+    // decided by its first frame.
+    let mut protocol = Protocol::Undecided;
     loop {
         tokio::select! {
             // Outbound: send queued messages to the client.
             Some(data) = outbound.recv() => {
                 let started = Instant::now();
+                let data = protocol.outgoing(data);
                 if !send_frame(&mut socket, &limits, data).await {
                     break;
                 }
@@ -182,7 +246,30 @@ pub async fn pump(
                 last_heard = Instant::now();
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
-                        let _ = inbound.send(bytes.to_vec());
+                        match protocol.incoming(&bytes) {
+                            Incoming::Game(frame) => {
+                                let _ = inbound.send(frame);
+                            }
+                            Incoming::Answer(reply) => {
+                                if !send_frame(&mut socket, &limits, reply).await {
+                                    break;
+                                }
+                            }
+                            Incoming::Ignore => {}
+                            Incoming::Malformed => {
+                                tracing::warn!("[ws] rejected a malformed engine frame");
+                                let _ = send_bounded(
+                                    &mut socket,
+                                    &limits,
+                                    Message::Close(Some(CloseFrame {
+                                        code: 1003,
+                                        reason: "malformed engine frame".into(),
+                                    })),
+                                )
+                                .await;
+                                break;
+                            }
+                        }
                     }
                     Some(Ok(Message::Text(_))) => {
                         tracing::warn!("[ws] rejected forbidden text frame");
@@ -217,6 +304,7 @@ pub async fn pump(
                 // The session ended: deliver what it queued last (a kick
                 // reason, for example), then close with its code.
                 while let Ok(data) = outbound.try_recv() {
+                    let data = protocol.outgoing(data);
                     if !send_frame(&mut socket, &limits, data).await {
                         return;
                     }
@@ -396,6 +484,72 @@ mod tests {
 
         // Act
         limits.assert_valid();
+    }
+
+    #[test]
+    fn a_plain_first_frame_keeps_the_connection_plain() {
+        // Arrange
+        let mut protocol = Protocol::Undecided;
+        let game = vec![8, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0];
+
+        // Act
+        let incoming = protocol.incoming(&game);
+        let outgoing = protocol.outgoing(vec![1, 2, 3]);
+
+        // Assert
+        assert_eq!(incoming, Incoming::Game(game));
+        assert_eq!(protocol, Protocol::Plain);
+        assert_eq!(outgoing, [1, 2, 3]);
+    }
+
+    #[test]
+    fn an_engine_client_gets_game_frames_unwrapped_and_wrapped() {
+        // Arrange
+        let mut protocol = Protocol::Undecided;
+        let sealed = crate::envelope::wrap_game(vec![5, 6, 7]);
+
+        // Act
+        let incoming = protocol.incoming(&sealed);
+        let outgoing = protocol.outgoing(vec![1, 2, 3]);
+
+        // Assert
+        assert_eq!(incoming, Incoming::Game(vec![5, 6, 7]));
+        assert_eq!(protocol, Protocol::Engine);
+        assert_eq!(
+            crate::envelope::open(&outgoing),
+            Some(crate::envelope::Envelope::Game(vec![1, 2, 3]))
+        );
+    }
+
+    #[test]
+    fn the_engine_answers_an_engine_ping_itself() {
+        // Arrange
+        let mut protocol = Protocol::Engine;
+
+        // Act
+        let incoming =
+            protocol.incoming(&crate::envelope::seal(&crate::envelope::Envelope::Ping(42)));
+
+        // Assert
+        let Incoming::Answer(reply) = incoming else {
+            panic!("{incoming:?}");
+        };
+        assert_eq!(
+            crate::envelope::open(&reply),
+            Some(crate::envelope::Envelope::Pong(42))
+        );
+    }
+
+    #[test]
+    fn a_plain_frame_after_an_engine_first_frame_is_malformed() {
+        // Arrange
+        let mut protocol = Protocol::Engine;
+
+        // Act
+        let incoming = protocol.incoming(&[8, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+
+        // Assert
+        assert_eq!(incoming, Incoming::Malformed);
     }
 
     #[test]
