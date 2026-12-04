@@ -20,12 +20,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::extract::ws::{WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::response::IntoResponse;
-use axum::routing::get;
 use axum::Router;
 use engine_clock::SharedSimulationClock;
+use engine_net::endpoint::{Accepted, Endpoint, LinkSetup, Refusal};
 use engine_persist::sqlite::Schema;
 use engine_persist::write_behind::{Batch, WriteBehind, Written};
 use engine_session::commands::{Domain, Phase, Phases, Registry};
@@ -131,6 +128,9 @@ fn write_positions(storage_url: &str, positions: Positions) -> Written<Positions
     }
 }
 
+/// Largest WebSocket message a client may send.
+const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
 /// The HTTP app: `/ws` only, behind the engine's no-JSON contract. Browser
 /// origins are not admitted (the demo has no web client).
 pub fn app(storage_url: &str, clock: SharedSimulationClock) -> Result<Router> {
@@ -146,27 +146,60 @@ pub fn app(storage_url: &str, clock: SharedSimulationClock) -> Result<Router> {
         saves: WriteBehind::start(move |positions| write_positions(&writer_url, positions)),
         clock,
     };
-    let origins = Arc::new(engine_net::origin::Policy::parse("")?);
+    let endpoint = Arc::new(DemoEndpoint {
+        game,
+        origins: engine_net::origin::Policy::parse("")?,
+    });
     Ok(Router::new()
         .route(
             "/ws",
-            get(
-                move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade, state: State<Game>| {
-                    let origins = Arc::clone(&origins);
-                    async move {
-                        if !origins.allows(&headers) {
-                            return axum::http::StatusCode::FORBIDDEN.into_response();
-                        }
-                        ws.on_upgrade(move |socket| connection(socket, state.0))
-                            .into_response()
-                    }
-                },
-            ),
+            engine_net::endpoint::route(endpoint, MAX_MESSAGE_BYTES),
         )
         .layer(axum::middleware::from_fn(
             engine_net::serving::forbid_json_serving,
-        ))
-        .with_state(game))
+        )))
+}
+
+/// demo-grid's WebSocket endpoint on the engine's (`engine_net::endpoint`).
+struct DemoEndpoint {
+    game: Game,
+    origins: engine_net::origin::Policy,
+}
+
+impl Endpoint for DemoEndpoint {
+    type Ticket = ();
+    type Context = ();
+
+    async fn admit(&self, headers: &axum::http::HeaderMap) -> std::result::Result<(), Refusal> {
+        if self.origins.allows(headers) {
+            Ok(())
+        } else {
+            Err(Refusal::new(
+                axum::http::StatusCode::FORBIDDEN,
+                "WebSocket origin is not allowed",
+            ))
+        }
+    }
+
+    async fn open(&self) -> LinkSetup<()> {
+        LinkSetup {
+            limits: engine_net::liveness::Limits::DEFAULT,
+            transform: None,
+            context: (),
+        }
+    }
+
+    async fn run(&self, _ticket: (), _context: (), link: Accepted) {
+        let Accepted { mut send, recv, .. } = link;
+        let mut frames = recv.into_messages();
+        if let Err(error) = session(&self.game, &mut send, &mut frames).await {
+            tracing::info!("demo session ended: {error:#}");
+        }
+    }
+
+    async fn finish(&self, _context: ()) -> bool {
+        false
+    }
 }
 
 /// Serve the game on `listener` until the process ends.
@@ -174,17 +207,6 @@ pub async fn serve(listener: tokio::net::TcpListener, storage_url: &str) -> Resu
     let app = app(storage_url, engine_clock::system_clock())?;
     axum::serve(listener, app).await?;
     Ok(())
-}
-
-async fn connection(socket: WebSocket, game: Game) {
-    let (mut send, reader, link) =
-        engine_net::connection::open(socket, engine_net::liveness::Limits::DEFAULT, None);
-    let mut frames = reader.into_messages();
-    match session(&game, &mut send, &mut frames).await {
-        Ok(()) => {}
-        Err(error) => tracing::info!("demo session ended: {error:#}"),
-    }
-    link.close(false).await;
 }
 
 async fn write(send: &mut engine_net::connection::FrameWriter, message: &S2c) -> Result<()> {

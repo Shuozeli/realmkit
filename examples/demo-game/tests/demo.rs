@@ -179,3 +179,27 @@ async fn the_server_sends_heartbeats_while_the_player_is_idle() {
     // Assert
     assert_eq!(heartbeats, 2);
 }
+
+#[tokio::test]
+async fn a_browser_origin_is_refused_before_the_upgrade() {
+    // Arrange: the demo admits no browser origins.
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let server = Server::start().await;
+    let mut request = format!("ws://{}/ws", server.address)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("Origin", "https://example.com".parse().unwrap());
+
+    // Act
+    let refused = tokio_tungstenite::connect_async(request).await;
+
+    // Assert
+    match refused {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status(), 403);
+        }
+        other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
+    }
+}
