@@ -107,6 +107,17 @@ pub struct Stats {
     ticks: AtomicU64,
     leases: AtomicU64,
     slowest_job_micros: AtomicU64,
+    /// Since the last [`Stats::take_peaks`].
+    peak_hold_micros: AtomicU64,
+    peak_wait_micros: AtomicU64,
+}
+
+/// The longest hold of the state and the longest wait for it (by a lease
+/// or the tick) over a period, from [`Stats::take_peaks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Peaks {
+    pub hold: Duration,
+    pub wait: Duration,
 }
 
 impl Stats {
@@ -125,6 +136,20 @@ impl Stats {
     /// The longest any job or tick held the state.
     pub fn slowest_job(&self) -> Duration {
         Duration::from_micros(self.slowest_job_micros.load(Ordering::Relaxed))
+    }
+
+    /// The longest hold (job, tick or lease) and the longest wait for the
+    /// state since the last call, which starts a new period.
+    pub fn take_peaks(&self) -> Peaks {
+        Peaks {
+            hold: Duration::from_micros(self.peak_hold_micros.swap(0, Ordering::Relaxed)),
+            wait: Duration::from_micros(self.peak_wait_micros.swap(0, Ordering::Relaxed)),
+        }
+    }
+
+    fn waited(&self, asked: Instant) {
+        self.peak_wait_micros
+            .fetch_max(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 }
 
@@ -369,7 +394,9 @@ where
 
     /// Wait for exclusive access to the state.
     pub async fn lease(&self) -> Lease<'_, S, K> {
+        let asked = Instant::now();
         let guard = self.shared.slot.lock().await;
+        self.stats.waited(asked);
         self.leased(guard)
     }
 
@@ -379,7 +406,9 @@ where
             let released = self.shared.released.notified();
             tokio::pin!(released);
             released.as_mut().enable();
+            let asked = Instant::now();
             let guard = self.shared.slot.lock().await;
+            self.stats.waited(asked);
             if !guard.ctx.gates.contains(key) {
                 return self.leased(guard);
             }
@@ -399,7 +428,9 @@ where
 
     /// Exclusive access from synchronous code outside the runtime.
     pub fn blocking_lease(&self) -> Lease<'_, S, K> {
+        let asked = Instant::now();
         let guard = self.shared.slot.blocking_lock();
+        self.stats.waited(asked);
         self.leased(guard)
     }
 
@@ -505,7 +536,9 @@ where
                     message = inbox.recv() => message,
                     () = frame.clock.sleep_until(due) => {
                         let frame = tick.as_mut().expect("tick is set");
+                        let asked = Instant::now();
                         let mut guard = shared.slot.lock().await;
+                        stats.waited(asked);
                         let Slot { state, ctx } = &mut *guard;
                         let (next, dropped) =
                             frame.pacing.next_deadline(due, frame.clock.now(), !frame.replay);
@@ -638,6 +671,9 @@ fn record(stats: &Stats, name: &str, what: &str, started: Instant, slow_job: Dur
     let held = started.elapsed();
     stats
         .slowest_job_micros
+        .fetch_max(held.as_micros() as u64, Ordering::Relaxed);
+    stats
+        .peak_hold_micros
         .fetch_max(held.as_micros() as u64, Ordering::Relaxed);
     if held > slow_job {
         tracing::warn!(owner = %name, what, held_ms = held.as_millis() as u64, "owner held its state too long");

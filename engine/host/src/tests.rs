@@ -451,3 +451,29 @@ fn try_lease_fails_while_the_state_is_leased() {
     drop(held);
     assert!(owner.try_lease().is_some());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peaks_record_the_longest_hold_and_wait_of_a_period() {
+    // Arrange: one lease holds the state for 30 ms while another waits.
+    let owner = Owner::<Vec<u32>, ()>::passive(Vec::new(), "peaks");
+    let first = owner.lease().await;
+    let waiting = tokio::spawn({
+        let owner = owner.clone();
+        async move {
+            drop(owner.lease().await);
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(first);
+    waiting.await.unwrap();
+
+    // Act
+    let peaks = owner.stats().take_peaks();
+    let next = owner.stats().take_peaks();
+
+    // Assert: the period's peaks, then a fresh period.
+    assert!(peaks.hold >= Duration::from_millis(25), "{peaks:?}");
+    assert!(peaks.wait >= Duration::from_millis(25), "{peaks:?}");
+    assert_eq!(next.hold, Duration::ZERO);
+    assert_eq!(next.wait, Duration::ZERO);
+}
