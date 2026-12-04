@@ -127,6 +127,90 @@ async fn a_released_job_may_gate_its_key_again() {
 }
 
 #[tokio::test]
+async fn a_follow_up_on_a_free_key_runs_right_after_its_job() {
+    // Arrange: a later job is already queued.
+    let (owner, _task) = owner();
+    owner
+        .post(|state, ctx| {
+            state.push(1);
+            ctx.after("脚本", |state, _| state.push(2));
+        })
+        .unwrap();
+    owner.post(|state, _| state.push(3)).unwrap();
+
+    // Act
+    let seen = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert
+    assert_eq!(seen, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn a_follow_up_on_a_gated_resource_waits_for_its_release() {
+    // Arrange: "脚本" is a shared resource held by one player's commit.
+    let (owner, _task) = owner();
+    owner.post(|_, ctx| ctx.gate("脚本")).unwrap();
+
+    // Act: another player's job needs it, hands over the rest, and other
+    // work keeps running.
+    owner
+        .post_for("乙", |_, ctx| {
+            ctx.after("脚本", |state, _| state.push(1))
+        })
+        .unwrap();
+    owner.post(|state, _| state.push(2)).unwrap();
+    let before = owner.run(|state, _| state.clone()).await.unwrap();
+    owner.post(|_, ctx| ctx.release(&"脚本")).unwrap();
+    let after = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert
+    assert_eq!(before, [2]);
+    assert_eq!(after, [2, 1]);
+}
+
+#[tokio::test]
+async fn follow_ups_wait_behind_jobs_already_waiting_for_the_key() {
+    // Arrange
+    let (owner, _task) = owner();
+    owner.post(|_, ctx| ctx.gate("脚本")).unwrap();
+    owner.post_for("脚本", |state, _| state.push(1)).unwrap();
+    owner
+        .post(|_, ctx| ctx.after("脚本", |state, _| state.push(2)))
+        .unwrap();
+
+    // Act
+    owner.post(|_, ctx| ctx.release(&"脚本")).unwrap();
+    let seen = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert
+    assert_eq!(seen, [1, 2]);
+}
+
+#[tokio::test]
+async fn a_follow_up_that_takes_the_resource_holds_the_next_one_back() {
+    // Arrange: two follow-ups for a free resource; the first takes it.
+    let (owner, _task) = owner();
+    owner
+        .post(|_, ctx| {
+            ctx.after("脚本", |state, ctx| {
+                state.push(1);
+                ctx.gate("脚本");
+            });
+            ctx.after("脚本", |state, _| state.push(2));
+        })
+        .unwrap();
+
+    // Act
+    let held = owner.run(|state, _| state.clone()).await.unwrap();
+    owner.post(|_, ctx| ctx.release(&"脚本")).unwrap();
+    let released = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert
+    assert_eq!(held, [1]);
+    assert_eq!(released, [1, 2]);
+}
+
+#[tokio::test]
 async fn the_tick_runs_once_per_frame_of_the_controlled_clock() {
     // Arrange: a 40 ms frame on a paused controlled clock.
     let clock = engine_clock::controlled_clock_start_paused(Some(1_000_000));
@@ -134,9 +218,11 @@ async fn the_tick_runs_once_per_frame_of_the_controlled_clock() {
         tick: Some(Tick {
             clock: clock.clone(),
             pacing: Pacing::new(Duration::from_millis(40), Duration::from_secs(1)),
-            run: Box::new(|state: &mut Vec<u32>, ctx: &mut Ctx<&'static str>| {
-                state.push(ctx.tick() as u32)
-            }),
+            run: Box::new(
+                |state: &mut Vec<u32>, ctx: &mut Ctx<Vec<u32>, &'static str>| {
+                    state.push(ctx.tick() as u32)
+                },
+            ),
         }),
         ..Options::named("ticking")
     };

@@ -10,6 +10,9 @@
 //! flight, for example a commit waiting for storage: jobs sent for that key
 //! wait, every other job keeps running, and releasing the key runs the
 //! waiting jobs in the order they arrived ([`Ctx::gate`], [`Ctx::release`]).
+//! A key can also name a shared resource rather than a player: a job that
+//! finds the resource gated hands the rest of its work to [`Ctx::after`],
+//! which runs it once the resource is released.
 //!
 //! An owner can also run a frame tick on the engine clock's pacing, keeps
 //! counts of what it ran, and warns when one job held the state too long.
@@ -27,16 +30,17 @@ use engine_clock::SharedSimulationClock;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-type Job<S, K> = Box<dyn FnOnce(&mut S, &mut Ctx<K>) + Send>;
+type Job<S, K> = Box<dyn FnOnce(&mut S, &mut Ctx<S, K>) + Send>;
 
 /// What a job can do besides changing the state.
-pub struct Ctx<K> {
+pub struct Ctx<S, K> {
     gates: HashSet<K>,
     released: Vec<K>,
+    after: Vec<(K, Job<S, K>)>,
     tick: u64,
 }
 
-impl<K: Hash + Eq + Clone> Ctx<K> {
+impl<S, K: Hash + Eq + Clone> Ctx<S, K> {
     /// Hold jobs sent for `key` until [`Self::release`].
     pub fn gate(&mut self, key: K) {
         self.gates.insert(key);
@@ -52,6 +56,14 @@ impl<K: Hash + Eq + Clone> Ctx<K> {
 
     pub fn is_gated(&self, key: &K) -> bool {
         self.gates.contains(key)
+    }
+
+    /// Run `job` once `key` is not gated: right after this job when it is
+    /// free, otherwise when it is released, after the jobs already waiting
+    /// for it. A job that needs a gated resource returns without changing
+    /// anything and leaves the rest of its work to `job`.
+    pub fn after(&mut self, key: K, job: impl FnOnce(&mut S, &mut Ctx<S, K>) + Send + 'static) {
+        self.after.push((key, Box::new(job)));
     }
 
     /// How many frame ticks have run.
@@ -107,7 +119,7 @@ impl Stats {
 pub struct Tick<S, K> {
     pub clock: SharedSimulationClock,
     pub pacing: Pacing,
-    pub run: Box<dyn FnMut(&mut S, &mut Ctx<K>) + Send>,
+    pub run: Box<dyn FnMut(&mut S, &mut Ctx<S, K>) + Send>,
 }
 
 /// How an owner runs.
@@ -173,7 +185,7 @@ where
     /// Queue `job` without waiting for it.
     pub fn post(
         &self,
-        job: impl FnOnce(&mut S, &mut Ctx<K>) + Send + 'static,
+        job: impl FnOnce(&mut S, &mut Ctx<S, K>) + Send + 'static,
     ) -> Result<(), OwnerError> {
         self.send(Message::Job(Box::new(job)))
     }
@@ -182,7 +194,7 @@ where
     pub fn post_for(
         &self,
         key: K,
-        job: impl FnOnce(&mut S, &mut Ctx<K>) + Send + 'static,
+        job: impl FnOnce(&mut S, &mut Ctx<S, K>) + Send + 'static,
     ) -> Result<(), OwnerError> {
         self.send(Message::For(key, Box::new(job)))
     }
@@ -190,7 +202,7 @@ where
     /// Run `job` and wait for its result.
     pub async fn run<R: Send + 'static>(
         &self,
-        job: impl FnOnce(&mut S, &mut Ctx<K>) -> R + Send + 'static,
+        job: impl FnOnce(&mut S, &mut Ctx<S, K>) -> R + Send + 'static,
     ) -> Result<R, OwnerError> {
         let (result, answer) = oneshot::channel();
         self.post(move |state, ctx| {
@@ -204,7 +216,7 @@ where
     pub async fn run_for<R: Send + 'static>(
         &self,
         key: K,
-        job: impl FnOnce(&mut S, &mut Ctx<K>) -> R + Send + 'static,
+        job: impl FnOnce(&mut S, &mut Ctx<S, K>) -> R + Send + 'static,
     ) -> Result<R, OwnerError> {
         let (result, answer) = oneshot::channel();
         self.post_for(key, move |state, ctx| {
@@ -240,6 +252,7 @@ where
     let mut ctx = Ctx {
         gates: HashSet::new(),
         released: Vec::new(),
+        after: Vec::new(),
         tick: 0,
     };
     let mut waiting = Waiting::<S, K> {
@@ -270,6 +283,7 @@ where
                             tracing::warn!(owner = %name, dropped, "owner tick fell behind; dropped frames");
                         }
                         deadline = Some(next);
+                        settle_after(&mut state, &mut ctx, &mut waiting, &stats, &name, slow_job);
                         run_released(&mut state, &mut ctx, &mut waiting, &stats, &name, slow_job);
                         continue;
                     }
@@ -288,6 +302,7 @@ where
                 }
             }
         }
+        settle_after(&mut state, &mut ctx, &mut waiting, &stats, &name, slow_job);
         run_released(&mut state, &mut ctx, &mut waiting, &stats, &name, slow_job);
     }
     state
@@ -295,7 +310,7 @@ where
 
 fn run_job<S, K>(
     state: &mut S,
-    ctx: &mut Ctx<K>,
+    ctx: &mut Ctx<S, K>,
     job: Job<S, K>,
     stats: &Stats,
     name: &str,
@@ -307,11 +322,34 @@ fn run_job<S, K>(
     record(stats, name, "job", started, slow_job);
 }
 
+/// Place the follow-ups the last job or tick left with [`Ctx::after`]:
+/// behind their key when it is gated, otherwise run now, in order (a
+/// follow-up may leave follow-ups of its own).
+fn settle_after<S, K: Hash + Eq + Clone>(
+    state: &mut S,
+    ctx: &mut Ctx<S, K>,
+    waiting: &mut Waiting<S, K>,
+    stats: &Stats,
+    name: &str,
+    slow_job: Duration,
+) {
+    while !ctx.after.is_empty() {
+        let parked = std::mem::take(&mut ctx.after);
+        for (key, job) in parked {
+            if ctx.gates.contains(&key) {
+                waiting.jobs.entry(key).or_default().push_back(job);
+            } else {
+                run_job(state, ctx, job, stats, name, slow_job);
+            }
+        }
+    }
+}
+
 /// Run the jobs that waited for keys released by the last job, in order;
 /// a released job may gate its key again, which stops the rest.
 fn run_released<S, K: Hash + Eq + Clone>(
     state: &mut S,
-    ctx: &mut Ctx<K>,
+    ctx: &mut Ctx<S, K>,
     waiting: &mut Waiting<S, K>,
     stats: &Stats,
     name: &str,
@@ -324,6 +362,7 @@ fn run_released<S, K: Hash + Eq + Clone>(
                 break;
             };
             run_job(state, ctx, job, stats, name, slow_job);
+            settle_after(state, ctx, waiting, stats, name, slow_job);
         }
     }
 }
