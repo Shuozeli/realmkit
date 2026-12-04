@@ -1,4 +1,4 @@
-//! State owners (docs/design/engine-framework.md §4.3, §4.4).
+//! State owners (docs/design.md, "Owners, leases and key gates").
 //!
 //! An owner is one task that owns a piece of game state (a map, the realm)
 //! and runs the jobs sent to it one at a time, so game logic never needs a

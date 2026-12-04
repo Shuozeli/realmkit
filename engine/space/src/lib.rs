@@ -1,4 +1,4 @@
-//! Area of interest (docs/design/engine-framework.md §4.9, stage 3c).
+//! Area of interest (docs/design.md, "Visibility").
 //!
 //! An [`Interest`] keeps every entity of one map on a grid of cells and,
 //! for every viewer, the set of entities that viewer has been told about.

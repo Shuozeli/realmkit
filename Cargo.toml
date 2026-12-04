@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "engine/clock",
+    "engine/host",
+    "engine/net",
+    "engine/persist",
+    "engine/session",
+    "engine/space",
+    "engine/sync",
+    "engine/wire",
+    "examples/demo-game",
+]
+
+[workspace.dependencies]
+anyhow             = "1"
+tokio              = { version = "1", features = ["full"] }
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid               = { version = "1", features = ["v4"] }
+rand               = { version = "0.8", features = ["small_rng"] }
+sha2               = "0.10"

@@ -1,0 +1,59 @@
+# realmkit
+
+realmkit is a server engine for small online games, written in Rust on tokio. It covers what every such server needs and no single game should own. The game supplies its rules, its protocol and its data.
+
+- **State owners:** one task owns a piece of game state and runs jobs on it one at a time, with per-key gates, leases and a paced tick.
+- **Player session loops:** login, character select, then the in-world event loop, plus takeover and shutdown.
+- **WebSocket endpoint and wire envelope:** link liveness, Origin checks, and a guard that never serves JSON.
+- **Online table:** who owns which character, with one character per account.
+- **Area of interest:** who sees whom on a 2D grid, and what each client has been told.
+- **Persistence:** local SQLite with versioned migrations, a storage writer thread, write-behind snapshots, password hashing and resume tokens.
+- **Deterministic simulation clock:** used by the tick and by tests.
+
+It was extracted from a production MMORPG server, [Shuozeli/xlqy](https://github.com/Shuozeli/xlqy), which is its first user. The engine crates never name that game; a second game, `demo-grid` in `examples/demo-game`, is built only on the engine to keep it honest.
+
+## Crates
+
+| Crate | What it does |
+|---|---|
+| `engine-clock` | Simulation clock (system or controllable) and fixed-frame pacing with a bounded backlog |
+| `engine-host` | `Owner<S, K>`: one task owns state `S`; jobs (`run`, `post`), per-key gates (`run_for`, `Ctx::gate`), leases, a paced tick, stats |
+| `engine-net` | The game's WebSocket endpoint (`Endpoint`), connection pump, liveness limits, disconnect reasons, Origin allowlist, no-JSON serving guard |
+| `engine-wire` | The wire envelope (`engine.fbs`), protocol negotiation and the client-side link (`ClientLink`); no runtime dependencies, so clients use it too |
+| `engine-session` | `drive`: one connected player's event loop (`SessionHandler`); command table and phase gate (`commands`, `lobby::gate`); login and character-select loop (`lobby`); online table (`online`); takeover and shutdown |
+| `engine-space` | `Interest<K>`: entities on a grid, view rectangles, who should be told about whom when someone enters, moves or leaves |
+| `engine-sync` | `Known<K>`: what one client has been told, with deterministic introductions and removals |
+| `engine-persist` | SQLite with versioned schemas, `writer` (a storage thread), `write_behind` batches, Argon2 passwords, resume tokens |
+
+## Try it
+
+```bash
+cargo test --workspace
+```
+
+```bash
+DEMO_STORAGE_URL=sqlite:/absolute/path/demo.sqlite3 cargo run --release -p demo-game
+```
+
+demo-grid listens on `ws://127.0.0.1:7100/ws` (set `DEMO_BIND` to change it). Its protocol is in `examples/demo-game/src/protocol.rs`, and the tests in `examples/demo-game/tests/demo.rs` drive it with real WebSocket clients.
+
+## Documentation
+
+- [Architecture](docs/architecture.md): the crates, how a connection flows through them, and who owns what.
+- [Design](docs/design.md): the decisions and why, including what was measured and deferred.
+- [Codelab](docs/codelabs.md): build a small game on the engine, following demo-grid.
+- [Tasks](docs/tasks.md): what is planned next.
+
+## Status
+
+The crates are used in production by their first game and are not published to crates.io; depend on them by git:
+
+```toml
+engine-session = { git = "https://github.com/Shuozeli/realmkit", rev = "<commit>" }
+```
+
+The API still changes when the first game needs it to. Pin a commit.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

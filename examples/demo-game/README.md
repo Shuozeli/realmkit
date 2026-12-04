@@ -8,13 +8,11 @@ cells (`engine-space`). Positions are saved in the game's own SQLite file
 every 5 seconds and when a player leaves.
 
 It uses only the engine crates (`engine-clock`, `engine-net`,
-`engine-persist`, `engine-session`, `engine-host`, `engine-space`);
-`tools/check_engine_boundary.py` fails
-if it ever depends on anything outside the engine. See
-[docs/design/engine-framework.md](../../../docs/design/engine-framework.md).
+`engine-persist`, `engine-session`, `engine-host`, `engine-space`). If it
+needs something the engine does not offer, the engine is not generic enough
+yet. [docs/codelabs.md](../../docs/codelabs.md) walks through it.
 
 ```bash
-cd server
 DEMO_STORAGE_URL="sqlite:$(mktemp -d)/demo.sqlite3" cargo run --release -p demo-game
 ```
 

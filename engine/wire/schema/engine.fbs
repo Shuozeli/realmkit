@@ -1,4 +1,4 @@
-// The engine's own wire messages (docs/design/engine-framework.md §4.6).
+// The engine's own wire messages (docs/design.md, "Network").
 //
 // A client that speaks the engine protocol sends and receives every frame
 // as a size-prefixed `Frame` carrying the file identifier "ENG1". A game's

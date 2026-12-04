@@ -1,5 +1,4 @@
-//! What each client has been told (docs/design/engine-framework.md §4.9,
-//! stage 3c).
+//! What each client has been told (docs/design.md, "Visibility").
 //!
 //! A [`Known`] set is one client's knowledge: the entities it has been
 //! introduced to and not told to forget. The game decides who should be

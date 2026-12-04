@@ -1,8 +1,9 @@
 //! demo-grid: the engine's second game.
 //!
 //! Players log in with a name and a password (a new name creates the
-//! player; commands before it are ignored), chat with everyone online, and
-//! walk on a 32 × 32 grid, seeing the players within [`VIEW`] of them. Each
+//! player; any other command before it closes the connection), chat with
+//! everyone online, and walk on a 32 × 32 grid, seeing the players within
+//! [`VIEW`] of them. Each
 //! position is queued for the game's SQLite file every few seconds and
 //! written when the player leaves, so a reconnect continues where it
 //! stopped.
