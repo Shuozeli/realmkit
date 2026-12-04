@@ -1,0 +1,171 @@
+use super::*;
+use std::time::Duration;
+
+fn owner() -> (Owner<Vec<u32>, &'static str>, JoinHandle<Vec<u32>>) {
+    Owner::spawn(Vec::new(), Options::named("test-owner"))
+}
+
+#[tokio::test]
+async fn run_returns_the_job_s_result_after_earlier_jobs() {
+    // Arrange
+    let (owner, _task) = owner();
+    owner.post(|state, _| state.push(1)).unwrap();
+
+    // Act
+    let seen = owner
+        .run(|state, _| {
+            state.push(2);
+            state.clone()
+        })
+        .await
+        .unwrap();
+
+    // Assert
+    assert_eq!(seen, [1, 2]);
+}
+
+#[tokio::test]
+async fn the_state_comes_back_when_every_handle_is_dropped() {
+    // Arrange
+    let (owner, task) = owner();
+    owner.post(|state, _| state.push(7)).unwrap();
+
+    // Act
+    drop(owner);
+    let state = task.await.unwrap();
+
+    // Assert
+    assert_eq!(state, [7]);
+}
+
+// The busy job blocks its thread, so the test needs a second one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_full_queue_refuses_the_job() {
+    // Arrange: a one-job queue, and an owner busy until released.
+    let options = Options {
+        capacity: 1,
+        ..Options::named("full")
+    };
+    let (owner, _task) = Owner::<(), ()>::spawn((), options);
+    let (hold, release) = std::sync::mpsc::channel::<()>();
+    owner
+        .post(move |_, _| {
+            let _ = release.recv();
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    owner.post(|_, _| {}).unwrap();
+
+    // Act
+    let refused = owner.post(|_, _| {});
+
+    // Assert
+    assert_eq!(refused, Err(OwnerError::Full));
+    hold.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn a_gated_key_waits_while_other_jobs_run() {
+    // Arrange: "甲" is gated (a commit in flight).
+    let (owner, _task) = owner();
+    owner.post(|_, ctx| ctx.gate("甲")).unwrap();
+
+    // Act
+    owner.post_for("甲", |state, _| state.push(1)).unwrap();
+    owner.post_for("乙", |state, _| state.push(2)).unwrap();
+    let before = owner.run(|state, _| state.clone()).await.unwrap();
+    owner.post(|_, ctx| ctx.release(&"甲")).unwrap();
+    let after = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert
+    assert_eq!(before, [2]);
+    assert_eq!(after, [2, 1]);
+}
+
+#[tokio::test]
+async fn released_jobs_run_in_arrival_order() {
+    // Arrange
+    let (owner, _task) = owner();
+    owner.post(|_, ctx| ctx.gate("甲")).unwrap();
+    for value in [1, 2, 3] {
+        owner
+            .post_for("甲", move |state, _| state.push(value))
+            .unwrap();
+    }
+
+    // Act
+    let state = owner
+        .run_for("乙", |_, ctx| ctx.release(&"甲"))
+        .await
+        .map(|()| ());
+    let seen = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert
+    assert!(state.is_ok());
+    assert_eq!(seen, [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn a_released_job_may_gate_its_key_again() {
+    // Arrange: the first waiting job starts another commit.
+    let (owner, _task) = owner();
+    owner.post(|_, ctx| ctx.gate("甲")).unwrap();
+    owner
+        .post_for("甲", |state, ctx| {
+            state.push(1);
+            ctx.gate("甲");
+        })
+        .unwrap();
+    owner.post_for("甲", |state, _| state.push(2)).unwrap();
+
+    // Act
+    owner.post(|_, ctx| ctx.release(&"甲")).unwrap();
+    let seen = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert: the second job waits for the new commit.
+    assert_eq!(seen, [1]);
+}
+
+#[tokio::test]
+async fn the_tick_runs_once_per_frame_of_the_controlled_clock() {
+    // Arrange: a 40 ms frame on a paused controlled clock.
+    let clock = engine_clock::controlled_clock_start_paused(Some(1_000_000));
+    let options = Options {
+        tick: Some(Tick {
+            clock: clock.clone(),
+            pacing: Pacing::new(Duration::from_millis(40), Duration::from_secs(1)),
+            run: Box::new(|state: &mut Vec<u32>, ctx: &mut Ctx<&'static str>| {
+                state.push(ctx.tick() as u32)
+            }),
+        }),
+        ..Options::named("ticking")
+    };
+    let (owner, _task) = Owner::spawn(Vec::new(), options);
+    let first = owner.run(|state, _| state.len()).await.unwrap();
+
+    // Act: four more frames.
+    clock.advance(Duration::from_millis(160)).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let ticks = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert: frame 0 ran at start, then one per 40 ms.
+    assert!(first <= 1);
+    assert_eq!(ticks, [0, 1, 2, 3, 4]);
+    assert_eq!(owner.stats().ticks(), 5);
+}
+
+#[tokio::test]
+async fn stats_count_jobs_and_the_slowest_hold() {
+    // Arrange
+    let (owner, _task) = owner();
+
+    // Act
+    owner
+        .run(|_, _| std::thread::sleep(Duration::from_millis(5)))
+        .await
+        .unwrap();
+
+    // Assert
+    assert_eq!(owner.stats().jobs(), 1);
+    assert!(owner.stats().slowest_job() >= Duration::from_millis(5));
+}

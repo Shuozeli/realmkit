@@ -6,12 +6,13 @@
 //! file every few seconds and written when the player leaves, so a
 //! reconnect continues where it stopped.
 //!
-//! It uses only the engine crates: `engine-net` for the WebSocket link, the
-//! Origin allowlist and the no-JSON contract; `engine-session` for each
-//! player's event loop and the command table; `engine-persist` for storage,
-//! write-behind saves and password hashing; `engine-clock` for the autosave
-//! timer. If this game needs something the engine does not offer, the engine
-//! is not generic enough yet.
+//! It uses only the engine crates: `engine-net` for the WebSocket endpoint,
+//! the link, the Origin allowlist and the no-JSON contract; `engine-host`
+//! for the room's state owner; `engine-session` for each player's event loop
+//! and the command table; `engine-persist` for storage, write-behind saves
+//! and password hashing; `engine-clock` for the autosave timer. If this game
+//! needs something the engine does not offer, the engine is not generic
+//! enough yet.
 
 pub mod protocol;
 
@@ -22,6 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use axum::Router;
 use engine_clock::SharedSimulationClock;
+use engine_host::{Options, Owner};
 use engine_net::endpoint::{Accepted, Endpoint, LinkSetup, Refusal};
 use engine_persist::sqlite::Schema;
 use engine_persist::write_behind::{Batch, WriteBehind, Written};
@@ -31,7 +33,7 @@ use engine_session::{
     Encode, EventSource, Flow, HandlerIo, SessionHandler, Signal, Sources, Timer,
 };
 use protocol::{C2s, S2c};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
 
 /// The grid is `GRID` cells wide and tall.
 pub const GRID: i32 = 32;
@@ -76,7 +78,9 @@ struct Room {
 
 #[derive(Clone)]
 struct Game {
-    room: Arc<Mutex<Room>>,
+    /// Who is online and the event channel, owned by one task
+    /// (`engine_host::Owner`): sessions send it jobs instead of locking.
+    room: Owner<Room>,
     storage_url: Arc<str>,
     saves: WriteBehind<Positions>,
     clock: SharedSimulationClock,
@@ -138,10 +142,14 @@ pub fn app(storage_url: &str, clock: SharedSimulationClock) -> Result<Router> {
     let (events, _) = broadcast::channel(256);
     let writer_url = storage_url.to_owned();
     let game = Game {
-        room: Arc::new(Mutex::new(Room {
-            online: HashMap::new(),
-            events,
-        })),
+        room: Owner::spawn(
+            Room {
+                online: HashMap::new(),
+                events,
+            },
+            Options::named("demo-room"),
+        )
+        .0,
         storage_url: storage_url.into(),
         saves: WriteBehind::start(move |positions| write_positions(&writer_url, positions)),
         clock,
@@ -292,10 +300,7 @@ async fn session(
     };
     // Subscribe before the welcome: everything said after the client has
     // seen it reaches this player.
-    let mut map_events = {
-        let room = game.room.lock().await;
-        Some(room.events.subscribe())
-    };
+    let mut map_events = Some(game.room.run(|room, _| room.events.subscribe()).await?);
     write(
         send,
         &S2c::Welcome {
@@ -327,7 +332,12 @@ async fn session(
     // reconnect always finds it.
     game.saves.queue((name.clone(), player.position));
     let saved = game.saves.flush().await;
-    game.room.lock().await.online.remove(&name);
+    let leaving = name.clone();
+    game.room
+        .run(move |room, _| {
+            room.online.remove(&leaving);
+        })
+        .await?;
     result?;
     saved
 }
@@ -379,12 +389,17 @@ async fn login(
     let Some(position) = checked else {
         return Ok(Err("wrong password".into()));
     };
-    let mut room = game.room.lock().await;
-    if room.online.contains_key(name) {
-        return Ok(Err("already online".into()));
-    }
-    room.online.insert(name.to_owned(), position);
-    Ok(Ok(position))
+    let name = name.to_owned();
+    Ok(game
+        .room
+        .run(move |room, _| {
+            if room.online.contains_key(&name) {
+                return Err("already online".to_owned());
+            }
+            room.online.insert(name, position);
+            Ok(position)
+        })
+        .await?)
 }
 
 /// demo-grid has no private mailbox and no takeover.
@@ -453,8 +468,6 @@ impl SessionHandler for DemoSession {
                 let x = (self.position.0 + i32::from(dx)).clamp(0, GRID - 1);
                 let y = (self.position.1 + i32::from(dy)).clamp(0, GRID - 1);
                 self.position = (x, y);
-                let mut room = self.game.room.lock().await;
-                room.online.insert(self.name.clone(), self.position);
                 S2c::Moved {
                     name: self.name.clone(),
                     x,
@@ -465,8 +478,18 @@ impl SessionHandler for DemoSession {
             C2s::Login { .. } => return Flow::Continue,
         };
         // Everyone online sees it, this player included, through the map
-        // channel, so every client observes one order.
-        let _ = self.game.room.lock().await.events.send(event);
+        // channel, so every client observes one order. One room job records
+        // the position and publishes the event.
+        let (name, position) = (self.name.clone(), self.position);
+        let published = self.game.room.run(move |room, _| {
+            if let Some(online) = room.online.get_mut(&name) {
+                *online = position;
+            }
+            let _ = room.events.send(event);
+        });
+        if published.await.is_err() {
+            return Flow::Leave;
+        }
         Flow::Continue
     }
 

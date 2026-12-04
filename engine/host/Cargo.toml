@@ -1,0 +1,14 @@
+[package]
+name        = "engine-host"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "Engine: state owners, one task that owns a piece of game state and runs the jobs sent to it one at a time."
+
+[dependencies]
+tokio        = { workspace = true }
+tracing      = { workspace = true }
+engine-clock = { path = "../clock" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
