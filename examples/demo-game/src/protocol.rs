@@ -41,6 +41,19 @@ fn i32_at(bytes: &[u8], at: usize) -> Result<i32> {
 }
 
 impl C2s {
+    /// Every command's name, as [`C2s::name`] gives it.
+    pub const NAMES: [&'static str; 4] = ["Login", "Say", "Move", "Quit"];
+
+    /// The command's name, for the command table.
+    pub fn name(&self) -> &'static str {
+        match self {
+            C2s::Login { .. } => "Login",
+            C2s::Say { .. } => "Say",
+            C2s::Move { .. } => "Move",
+            C2s::Quit => "Quit",
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         match self {
             C2s::Login { name, password } => {

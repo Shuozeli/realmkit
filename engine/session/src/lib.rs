@@ -21,6 +21,8 @@
 //! [`Flow::Leave`] (or the client's frame stream ends) with `Ok(())`, and
 //! with the error when `before_event` fails.
 
+pub mod commands;
+
 use std::future::Future;
 use std::time::{Duration, Instant};
 

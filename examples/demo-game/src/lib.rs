@@ -8,9 +8,10 @@
 //!
 //! It uses only the engine crates: `engine-net` for the WebSocket link, the
 //! Origin allowlist and the no-JSON contract; `engine-session` for each
-//! player's event loop; `engine-persist` for storage, write-behind saves and
-//! password hashing; `engine-clock` for the autosave timer. If this game needs something the
-//! engine does not offer, the engine is not generic enough yet.
+//! player's event loop and the command table; `engine-persist` for storage,
+//! write-behind saves and password hashing; `engine-clock` for the autosave
+//! timer. If this game needs something the engine does not offer, the engine
+//! is not generic enough yet.
 
 pub mod protocol;
 
@@ -27,6 +28,7 @@ use axum::Router;
 use engine_clock::SharedSimulationClock;
 use engine_persist::sqlite::Schema;
 use engine_persist::write_behind::{Batch, WriteBehind, Written};
+use engine_session::commands::{Domain, Phase, Phases, Registry, Route};
 use engine_session::{
     Encode, EventSource, Flow, HandlerIo, SessionHandler, Signal, Sources, Timer,
 };
@@ -51,6 +53,22 @@ const SCHEMA: Schema = Schema {
     );
     PRAGMA user_version = 1;"],
 };
+
+/// demo-grid's command table: logging in is the only thing a new
+/// connection may do; the rest needs a logged-in player.
+static COMMANDS: std::sync::LazyLock<Registry<()>> = std::sync::LazyLock::new(|| {
+    let mut registry = Registry::new();
+    registry
+        .register("Login", Phases::LOGIN, Domain::Connection, ())
+        .register("Say", Phases::IN_WORLD, Domain::Realm, ())
+        .register("Move", Phases::IN_WORLD, Domain::Map, ())
+        .register("Quit", Phases::IN_WORLD, Domain::Connection, ());
+    registry
+});
+
+fn allowed(message: &C2s, phase: Phase) -> bool {
+    matches!(COMMANDS.route(message.name(), phase), Route::Run(_))
+}
 
 /// Who is online and the channel every player's events go out on.
 struct Room {
@@ -183,7 +201,8 @@ async fn session(
         .await
         .context("no login in time")?
         .context("closed before login")?;
-    let C2s::Login { name, password } = C2s::decode(&first)? else {
+    let first = C2s::decode(&first)?;
+    let (true, C2s::Login { name, password }) = (allowed(&first, Phase::Login), first) else {
         write(
             send,
             &S2c::Refused {
@@ -351,6 +370,9 @@ impl SessionHandler for DemoSession {
         let Ok(message) = C2s::decode(&frame) else {
             return Flow::Leave;
         };
+        if !allowed(&message, Phase::InWorld) {
+            return Flow::Continue;
+        }
         let event = match message {
             C2s::Say { text } => S2c::Said {
                 name: self.name.clone(),
