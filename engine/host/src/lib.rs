@@ -22,12 +22,14 @@
 //! caller's own state) takes a [`Lease`] instead: exclusive access to the
 //! state, queued fairly with the jobs, released when the lease drops.
 //! [`Owner::lease_for`] waits while a key is gated, like [`Owner::run_for`].
-//! A passive owner ([`Owner::passive`]) has no task: it only grants leases.
+//! A passive owner ([`Owner::passive`]) has no task: it only grants leases
+//! until [`Owner::start`] gives it one (state that is shared before the
+//! runtime that drives it exists).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -130,7 +132,22 @@ impl Stats {
 pub struct Tick<S, K> {
     pub clock: SharedSimulationClock,
     pub pacing: Pacing,
-    pub run: Box<dyn FnMut(&mut S, &mut Ctx<S, K>) + Send>,
+    /// Run every frame of a backlog instead of dropping the frames beyond
+    /// the pacing's tolerance: for a controlled clock that jumps ahead,
+    /// where each frame of the jump is expected to run.
+    pub replay: bool,
+    pub run: Box<dyn FnMut(&mut S, &mut Ctx<S, K>, Frame) + Send>,
+}
+
+/// The frame a tick runs for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Frame {
+    /// When this frame was due on the tick's clock.
+    pub due: Instant,
+    /// When the next frame is due.
+    pub next: Instant,
+    /// Frames dropped after this one because the owner fell behind.
+    pub dropped: u64,
 }
 
 /// How an owner runs.
@@ -172,11 +189,14 @@ struct Shared<S, K> {
     slot: Mutex<Slot<S, K>>,
     /// Woken whenever a key is released, for [`Owner::lease_for`].
     released: Notify,
-    passive: bool,
+    /// No task runs jobs (yet).
+    passive: AtomicBool,
+    /// A passive owner's queue, until [`Owner::start`] hands it to a task.
+    inbox: std::sync::Mutex<Option<mpsc::Receiver<Message<S, K>>>>,
 }
 
 impl<S, K> Shared<S, K> {
-    fn new(state: S, passive: bool) -> Arc<Self> {
+    fn new(state: S, inbox: Option<mpsc::Receiver<Message<S, K>>>) -> Arc<Self> {
         Arc::new(Self {
             slot: Mutex::new(Slot {
                 state,
@@ -188,7 +208,8 @@ impl<S, K> Shared<S, K> {
                 },
             }),
             released: Notify::new(),
-            passive,
+            passive: AtomicBool::new(inbox.is_some()),
+            inbox: std::sync::Mutex::new(inbox),
         })
     }
 }
@@ -236,7 +257,7 @@ impl<S, K> Drop for Lease<'_, S, K> {
         if ctx.released.is_empty() && ctx.after.is_empty() {
             return;
         }
-        if owner.shared.passive {
+        if owner.shared.passive.load(Ordering::Acquire) {
             // Nothing waits in a passive owner's queue; follow-ups need a task.
             ctx.released.clear();
             ctx.after.clear();
@@ -278,12 +299,14 @@ where
     pub fn spawn(state: S, options: Options<S, K>) -> (Self, JoinHandle<S>) {
         let (queue, inbox) = mpsc::channel(options.capacity.max(1));
         let stats = Arc::new(Stats::default());
-        let shared = Shared::new(state, false);
+        let shared = Shared::new(state, None);
         let (name, slow_job) = (Arc::from(options.name.as_str()), options.slow_job);
+        let first_frame = options.tick.as_ref().map(|tick| tick.clock.now());
         let task = tokio::spawn(run_owner(
             Arc::clone(&shared),
             inbox,
             options,
+            first_frame,
             Arc::clone(&stats),
         ));
         (
@@ -299,16 +322,49 @@ where
     }
 
     /// An owner without a task: it grants leases, and refuses jobs
-    /// ([`OwnerError::Stopped`]). It needs no runtime to be created.
+    /// ([`OwnerError::Stopped`]) until [`Self::start`]. It needs no runtime
+    /// to be created.
     pub fn passive(state: S, name: &str) -> Self {
-        let (queue, _) = mpsc::channel(1);
+        let defaults = Options::<S, K>::named(name);
+        let (queue, inbox) = mpsc::channel(defaults.capacity);
         Self {
             queue,
             stats: Arc::new(Stats::default()),
-            shared: Shared::new(state, true),
+            shared: Shared::new(state, Some(inbox)),
             name: Arc::from(name),
-            slow_job: Options::<S, K>::named(name).slow_job,
+            slow_job: defaults.slow_job,
         }
+    }
+
+    /// Give a passive owner its task, with `tick` if it runs frames: from
+    /// now on it runs jobs like a spawned owner, and leases keep working.
+    /// Every handle, including those cloned before, reaches the task. The
+    /// task ends when every handle is dropped. Refused
+    /// ([`OwnerError::Stopped`]) when the owner already has a task.
+    pub fn start(&self, tick: Option<Tick<S, K>>) -> Result<JoinHandle<S>, OwnerError> {
+        let inbox = self
+            .shared
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or(OwnerError::Stopped)?;
+        let options = Options {
+            capacity: 0,
+            slow_job: self.slow_job,
+            tick,
+            name: self.name.to_string(),
+        };
+        let first_frame = options.tick.as_ref().map(|tick| tick.clock.now());
+        let task = tokio::spawn(run_owner(
+            Arc::clone(&self.shared),
+            inbox,
+            options,
+            first_frame,
+            Arc::clone(&self.stats),
+        ));
+        self.shared.passive.store(false, Ordering::Release);
+        Ok(task)
     }
 
     /// Wait for exclusive access to the state.
@@ -403,6 +459,9 @@ where
     }
 
     fn send(&self, message: Message<S, K>) -> Result<(), OwnerError> {
+        if self.shared.passive.load(Ordering::Acquire) {
+            return Err(OwnerError::Stopped);
+        }
         self.queue.try_send(message).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => OwnerError::Full,
             mpsc::error::TrySendError::Closed(_) => OwnerError::Stopped,
@@ -420,6 +479,8 @@ async fn run_owner<S, K>(
     shared: Arc<Shared<S, K>>,
     mut inbox: mpsc::Receiver<Message<S, K>>,
     options: Options<S, K>,
+    // Frame 0 is due when the owner is spawned or started.
+    first_frame: Option<Instant>,
     stats: Arc<Stats>,
 ) -> S
 where
@@ -435,7 +496,7 @@ where
         name,
         ..
     } = options;
-    let mut deadline = tick.as_ref().map(|tick| tick.clock.now());
+    let mut deadline = first_frame;
     loop {
         let message = match (&tick, deadline) {
             (Some(frame), Some(due)) => {
@@ -446,15 +507,16 @@ where
                         let frame = tick.as_mut().expect("tick is set");
                         let mut guard = shared.slot.lock().await;
                         let Slot { state, ctx } = &mut *guard;
-                        let started = Instant::now();
-                        (frame.run)(state, ctx);
-                        ctx.tick += 1;
-                        stats.ticks.fetch_add(1, Ordering::Relaxed);
-                        record(&stats, &name, "tick", started, slow_job);
-                        let (next, dropped) = frame.pacing.next_deadline(due, frame.clock.now(), true);
+                        let (next, dropped) =
+                            frame.pacing.next_deadline(due, frame.clock.now(), !frame.replay);
                         if dropped > 0 {
                             tracing::warn!(owner = %name, dropped, "owner tick fell behind; dropped frames");
                         }
+                        let started = Instant::now();
+                        (frame.run)(state, ctx, Frame { due, next, dropped });
+                        ctx.tick += 1;
+                        stats.ticks.fetch_add(1, Ordering::Relaxed);
+                        record(&stats, &name, "tick", started, slow_job);
                         deadline = Some(next);
                         settle(state, ctx, &mut waiting, &stats, &name, slow_job, &shared.released);
                         continue;

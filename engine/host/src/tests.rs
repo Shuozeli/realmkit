@@ -218,8 +218,9 @@ async fn the_tick_runs_once_per_frame_of_the_controlled_clock() {
         tick: Some(Tick {
             clock: clock.clone(),
             pacing: Pacing::new(Duration::from_millis(40), Duration::from_secs(1)),
+            replay: false,
             run: Box::new(
-                |state: &mut Vec<u32>, ctx: &mut Ctx<Vec<u32>, &'static str>| {
+                |state: &mut Vec<u32>, ctx: &mut Ctx<Vec<u32>, &'static str>, _: Frame| {
                     state.push(ctx.tick() as u32)
                 },
             ),
@@ -238,6 +239,116 @@ async fn the_tick_runs_once_per_frame_of_the_controlled_clock() {
     assert!(first <= 1);
     assert_eq!(ticks, [0, 1, 2, 3, 4]);
     assert_eq!(owner.stats().ticks(), 5);
+}
+
+/// A tick on a paused controlled clock that records, per frame, when it
+/// was due, when the next one is due (both in ms after the start) and how
+/// many frames were dropped.
+fn frame_log(
+    clock: &engine_clock::SharedSimulationClock,
+    replay: bool,
+) -> Tick<Vec<(u64, u64, u64)>, ()> {
+    let start = clock.now();
+    Tick {
+        clock: clock.clone(),
+        pacing: Pacing::new(Duration::from_millis(40), Duration::from_millis(80)),
+        replay,
+        run: Box::new(
+            move |state: &mut Vec<(u64, u64, u64)>, _: &mut Ctx<_, ()>, frame: Frame| {
+                let ms = |at: std::time::Instant| at.duration_since(start).as_millis() as u64;
+                state.push((ms(frame.due), ms(frame.next), frame.dropped));
+            },
+        ),
+    }
+}
+
+#[tokio::test]
+async fn a_tick_behind_by_more_than_the_backlog_drops_the_missed_frames() {
+    // Arrange: 40 ms frames, 80 ms tolerated.
+    let clock = engine_clock::controlled_clock_start_paused(Some(1_000_000));
+    let options = Options {
+        tick: Some(frame_log(&clock, false)),
+        ..Options::named("shedding")
+    };
+    let (owner, _task) = Owner::spawn(Vec::new(), options);
+    owner.run(|state, _| state.len()).await.unwrap();
+
+    // Act: the clock jumps 400 ms.
+    clock.advance(Duration::from_millis(400)).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let frames = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert: frame 0, then the frame due at 40 ms runs late and the eight
+    // after it are dropped; the next one is due a frame after now.
+    assert_eq!(frames, [(0, 40, 0), (40, 440, 8)]);
+}
+
+#[tokio::test]
+async fn a_replaying_tick_runs_every_frame_of_a_jump() {
+    // Arrange
+    let clock = engine_clock::controlled_clock_start_paused(Some(1_000_000));
+    let options = Options {
+        tick: Some(frame_log(&clock, true)),
+        ..Options::named("replaying")
+    };
+    let (owner, _task) = Owner::spawn(Vec::new(), options);
+    owner.run(|state, _| state.len()).await.unwrap();
+
+    // Act
+    clock.advance(Duration::from_millis(400)).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let frames = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert: every 40 ms frame up to 400 ms ran, none dropped.
+    let expected: Vec<(u64, u64, u64)> = (0..=10)
+        .map(|frame| (frame * 40, frame * 40 + 40, 0))
+        .collect();
+    assert_eq!(frames, expected);
+}
+
+#[tokio::test]
+async fn a_started_passive_owner_runs_jobs_from_handles_cloned_before() {
+    // Arrange: a handle cloned while the owner is passive.
+    let owner = Owner::<Vec<u32>, ()>::passive(Vec::new(), "late");
+    let before = owner.clone();
+    owner.lease().await.push(1);
+
+    // Act
+    let _task = owner.start(None).unwrap();
+    before.post(|state, _| state.push(2)).unwrap();
+    let state = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert
+    assert_eq!(state, [1, 2]);
+}
+
+#[tokio::test]
+async fn a_started_owner_runs_its_tick() {
+    // Arrange
+    let clock = engine_clock::controlled_clock_start_paused(Some(1_000_000));
+    let owner = Owner::<Vec<(u64, u64, u64)>, ()>::passive(Vec::new(), "late-tick");
+
+    // Act
+    let _task = owner.start(Some(frame_log(&clock, true))).unwrap();
+    clock.advance(Duration::from_millis(80)).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let frames = owner.run(|state, _| state.clone()).await.unwrap();
+
+    // Assert
+    assert_eq!(frames, [(0, 40, 0), (40, 80, 0), (80, 120, 0)]);
+}
+
+#[tokio::test]
+async fn an_owner_starts_only_once() {
+    // Arrange
+    let owner = Owner::<Vec<u32>, ()>::passive(Vec::new(), "once");
+    let _task = owner.start(None).unwrap();
+
+    // Act
+    let again = owner.start(None);
+
+    // Assert
+    assert_eq!(again.err(), Some(OwnerError::Stopped));
 }
 
 #[tokio::test]
