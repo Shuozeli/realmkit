@@ -3,23 +3,23 @@
 //! A player's link can die without a FIN (Wi-Fi drop, sleep, NAT timeout,
 //! or a proxy that keeps its upstream open). Without a bound, the pump then
 //! waits forever in a socket write once the TCP buffers fill, never reads
-//! again, and the session behind it only notices after the 300 s source idle
-//! limit. So the pump:
+//! again, and the session behind it only notices at its idle limit. So the
+//! pump, within the game's [`Limits`]:
 //!
-//! * bounds every write with [`write_timeout`]: [`WRITE_TIMEOUT_BASE`] plus
-//!   one second per [`WRITE_MIN_BYTES_PER_SEC`] of the frame, so a large
-//!   world snapshot over a slow China-Tokyo link still gets through while a
-//!   peer that stops reading is dropped instead of blocking the pump;
-//! * splits a frame larger than [`WS_MESSAGE_MAX_BYTES`] into several
-//!   WebSocket messages (every client reassembles the size-prefixed stream
+//! * bounds every write with [`Limits::write_timeout`]: a base time plus one
+//!   second per [`Limits::write_min_bytes_per_sec`] of the frame, so a large
+//!   world snapshot over a slow long-distance link still gets through while
+//!   a peer that stops reading is dropped instead of blocking the pump;
+//! * splits a frame larger than [`Limits::message_max_bytes`] into several
+//!   WebSocket messages (the client reassembles the size-prefixed stream
 //!   across messages). A browser only reports a message once it has fully
 //!   arrived, so one 2 MB catalogue on a 120 KB/s link used to be 17 s of
 //!   apparent silence: the client's liveness rules closed the link mid-frame
 //!   and a remembered login or reconnect retried forever (2026-11-23);
-//! * sends a WebSocket ping every [`PING_EVERY`] and drops a peer that sent
-//!   nothing (no frame, no pong) for [`PEER_SILENCE_LIMIT`]. Browsers,
-//!   Electron and tungstenite answer pings in the network stack, so a hidden
-//!   tab or a busy client stays connected;
+//! * sends a WebSocket ping every [`Limits::ping_every`] and drops a peer
+//!   that sent nothing (no frame, no pong) for [`Limits::peer_silence_limit`].
+//!   Browsers, Electron and tungstenite answer pings in the network stack, so
+//!   a hidden tab or a busy client stays connected;
 //! * on [`close`], flushes what is queued and sends a close frame, so a kick
 //!   reason or the restart notice reaches the client before the socket goes.
 //!
@@ -33,45 +33,94 @@ use futures_util::StreamExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-/// Time every write gets regardless of size.
-pub const WRITE_TIMEOUT_BASE: Duration = Duration::from_secs(30);
-/// The slowest link still treated as alive (32 KiB/s).
-pub const WRITE_MIN_BYTES_PER_SEC: u64 = 32 * 1024;
-/// Upper bound for one write.
-pub const WRITE_TIMEOUT_MAX: Duration = Duration::from_secs(600);
-
-/// How long one write of `len` bytes may take before the peer counts as gone.
-/// 2026-11-23: a flat 10 s dropped players on slow links right after they
-/// entered the world (the entry snapshot takes longer than that to send).
-pub fn write_timeout(len: usize) -> Duration {
-    let per_size = Duration::from_secs(len as u64 / WRITE_MIN_BYTES_PER_SEC);
-    (WRITE_TIMEOUT_BASE + per_size).min(WRITE_TIMEOUT_MAX)
+/// How a link's writes are paced and when its peer counts as gone. Start
+/// from [`Limits::DEFAULT`] and override what a game needs:
+/// `Limits { ping_every: …, ..Limits::DEFAULT }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Time every write gets regardless of size.
+    pub write_timeout_base: Duration,
+    /// The slowest link still treated as alive, in bytes per second.
+    pub write_min_bytes_per_sec: u64,
+    /// Upper bound for one write.
+    pub write_timeout_max: Duration,
+    /// Largest WebSocket message sent; a bigger frame goes out as
+    /// consecutive messages of this size.
+    pub message_max_bytes: usize,
+    /// How often the server pings the peer.
+    pub ping_every: Duration,
+    /// Silence (no frame, no pong) after which the peer counts as gone.
+    pub peer_silence_limit: Duration,
 }
-/// Largest WebSocket message the server sends; a bigger frame goes out as
-/// consecutive messages of this size, so even the slowest link still alive
-/// ([`WRITE_MIN_BYTES_PER_SEC`]) delivers one about every second.
-pub const WS_MESSAGE_MAX_BYTES: usize = 32 * 1024;
 
-/// The WebSocket messages that carry one outbound frame, in order.
-pub fn ws_messages(frame: Vec<u8>) -> impl Iterator<Item = axum::body::Bytes> {
-    let frame = axum::body::Bytes::from(frame);
-    let len = frame.len().max(1);
-    (0..len)
-        .step_by(WS_MESSAGE_MAX_BYTES)
-        .map(move |start| frame.slice(start..(start + WS_MESSAGE_MAX_BYTES).min(frame.len())))
+impl Limits {
+    /// Tuned for browsers on slow, long-distance links:
+    ///
+    /// * writes get 30 s plus a second per 32 KiB, at most 600 s. A flat
+    ///   10 s dropped players on slow links right after they entered the
+    ///   world, while the entry snapshot was still being sent (2026-11-23);
+    /// * messages are at most 32 KiB, so even the slowest live link delivers
+    ///   one about every second;
+    /// * a ping every 15 s, and a peer silent for 45 s is gone, so two
+    ///   unanswered pings are tolerated.
+    pub const DEFAULT: Self = Self {
+        write_timeout_base: Duration::from_secs(30),
+        write_min_bytes_per_sec: 32 * 1024,
+        write_timeout_max: Duration::from_secs(600),
+        message_max_bytes: 32 * 1024,
+        ping_every: Duration::from_secs(15),
+        peer_silence_limit: Duration::from_secs(45),
+    };
+
+    /// Panics on a limit the pump cannot run with: a zero message size,
+    /// link speed or ping interval.
+    pub fn assert_valid(&self) {
+        assert!(self.message_max_bytes > 0, "message_max_bytes must be > 0");
+        assert!(
+            self.write_min_bytes_per_sec > 0,
+            "write_min_bytes_per_sec must be > 0"
+        );
+        assert!(!self.ping_every.is_zero(), "ping_every must be > 0");
+    }
+
+    /// How long one write of `len` bytes may take before the peer counts as
+    /// gone.
+    pub fn write_timeout(&self, len: usize) -> Duration {
+        let per_size = Duration::from_secs(len as u64 / self.write_min_bytes_per_sec);
+        (self.write_timeout_base + per_size).min(self.write_timeout_max)
+    }
+
+    /// The WebSocket messages that carry one outbound frame, in order.
+    pub fn ws_messages(&self, frame: Vec<u8>) -> impl Iterator<Item = axum::body::Bytes> {
+        let max = self.message_max_bytes;
+        let frame = axum::body::Bytes::from(frame);
+        let len = frame.len().max(1);
+        (0..len)
+            .step_by(max)
+            .map(move |start| frame.slice(start..(start + max).min(frame.len())))
+    }
+
+    /// Whether a peer last heard at `last_heard` is gone at `now`.
+    pub fn peer_silent(&self, last_heard: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(last_heard) >= self.peer_silence_limit
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
 }
 
 /// Send one outbound frame; false when the peer is gone.
-async fn send_frame(socket: &mut WebSocket, frame: Vec<u8>) -> bool {
-    for message in ws_messages(frame) {
-        if !send_bounded(socket, Message::Binary(message)).await {
+async fn send_frame(socket: &mut WebSocket, limits: &Limits, frame: Vec<u8>) -> bool {
+    for message in limits.ws_messages(frame) {
+        if !send_bounded(socket, limits, Message::Binary(message)).await {
             return false;
         }
     }
     true
 }
-pub const PING_EVERY: Duration = Duration::from_secs(15);
-pub const PEER_SILENCE_LIMIT: Duration = Duration::from_secs(45);
 
 /// The pump reads nothing while it writes, so time spent writing is not the
 /// peer's silence: a 1.88 MB catalogue taking 57 s on a slow link otherwise
@@ -84,18 +133,13 @@ pub fn credit_write_time(last_heard: Instant, started: Instant, finished: Instan
 /// Close code 1012 (Service Restart): the client reconnects quietly.
 pub const RESTART_CLOSE_CODE: u16 = 1012;
 
-/// Whether a peer last heard at `last_heard` is gone at `now`.
-pub fn peer_silent(last_heard: Instant, now: Instant) -> bool {
-    now.saturating_duration_since(last_heard) >= PEER_SILENCE_LIMIT
-}
-
-async fn send_bounded(socket: &mut WebSocket, message: Message) -> bool {
+async fn send_bounded(socket: &mut WebSocket, limits: &Limits, message: Message) -> bool {
     // Only binary frames carry game data; control frames are tiny.
     let len = match &message {
         Message::Binary(bytes) => bytes.len(),
         _ => 0,
     };
-    let limit = write_timeout(len);
+    let limit = limits.write_timeout(len);
     match tokio::time::timeout(limit, socket.send(message)).await {
         Ok(Ok(())) => true,
         Ok(Err(_)) => false,
@@ -113,11 +157,13 @@ async fn send_bounded(socket: &mut WebSocket, message: Message) -> bool {
 /// the session until either side ends, the peer goes silent, or `close`.
 pub async fn pump(
     mut socket: WebSocket,
+    limits: Limits,
     mut outbound: mpsc::UnboundedReceiver<Vec<u8>>,
     inbound: mpsc::UnboundedSender<Vec<u8>>,
     mut close: oneshot::Receiver<CloseFrame>,
 ) {
-    let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
+    limits.assert_valid();
+    let mut ping = tokio::time::interval_at(Instant::now() + limits.ping_every, limits.ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_heard = Instant::now();
     loop {
@@ -125,7 +171,7 @@ pub async fn pump(
             // Outbound: send queued messages to the client.
             Some(data) = outbound.recv() => {
                 let started = Instant::now();
-                if !send_frame(&mut socket, data).await {
+                if !send_frame(&mut socket, &limits, data).await {
                     break;
                 }
                 last_heard = credit_write_time(last_heard, started, Instant::now());
@@ -142,6 +188,7 @@ pub async fn pump(
                         tracing::warn!("[ws] rejected forbidden text frame");
                         let _ = send_bounded(
                             &mut socket,
+                            &limits,
                             Message::Close(Some(CloseFrame {
                                 code: 1003,
                                 reason: "binary FlatBuffers required".into(),
@@ -155,14 +202,14 @@ pub async fn pump(
                 }
             }
             _ = ping.tick() => {
-                if peer_silent(last_heard, Instant::now()) {
+                if limits.peer_silent(last_heard, Instant::now()) {
                     tracing::info!(
                         "[ws] peer sent nothing for {} s; closing the link",
-                        PEER_SILENCE_LIMIT.as_secs()
+                        limits.peer_silence_limit.as_secs()
                     );
                     break;
                 }
-                if !send_bounded(&mut socket, Message::Ping(Default::default())).await {
+                if !send_bounded(&mut socket, &limits, Message::Ping(Default::default())).await {
                     break;
                 }
             }
@@ -170,12 +217,12 @@ pub async fn pump(
                 // The session ended: deliver what it queued last (a kick
                 // reason, for example), then close with its code.
                 while let Ok(data) = outbound.try_recv() {
-                    if !send_frame(&mut socket, data).await {
+                    if !send_frame(&mut socket, &limits, data).await {
                         return;
                     }
                 }
                 if let Ok(frame) = frame {
-                    let _ = send_bounded(&mut socket, Message::Close(Some(frame))).await;
+                    let _ = send_bounded(&mut socket, &limits, Message::Close(Some(frame))).await;
                 }
                 break;
             }
@@ -187,14 +234,16 @@ pub async fn pump(
 mod tests {
     use super::*;
 
+    const LIMITS: Limits = Limits::DEFAULT;
+
     #[test]
     fn a_peer_heard_recently_is_alive() {
         // Arrange
         let now = Instant::now();
-        let last_heard = now - (PEER_SILENCE_LIMIT - Duration::from_secs(1));
+        let last_heard = now - (LIMITS.peer_silence_limit - Duration::from_secs(1));
 
         // Act
-        let silent = peer_silent(last_heard, now);
+        let silent = LIMITS.peer_silent(last_heard, now);
 
         // Assert
         assert!(!silent);
@@ -204,10 +253,10 @@ mod tests {
     fn a_peer_silent_past_the_limit_is_gone() {
         // Arrange
         let now = Instant::now();
-        let last_heard = now - PEER_SILENCE_LIMIT;
+        let last_heard = now - LIMITS.peer_silence_limit;
 
         // Act
-        let silent = peer_silent(last_heard, now);
+        let silent = LIMITS.peer_silent(last_heard, now);
 
         // Assert
         assert!(silent);
@@ -216,10 +265,10 @@ mod tests {
     #[test]
     fn a_small_frame_gets_the_base_write_time() {
         // Arrange / Act
-        let limit = write_timeout(200);
+        let limit = LIMITS.write_timeout(200);
 
         // Assert
-        assert_eq!(limit, WRITE_TIMEOUT_BASE);
+        assert_eq!(limit, LIMITS.write_timeout_base);
     }
 
     #[test]
@@ -228,19 +277,19 @@ mod tests {
         let len = 4 * 1024 * 1024;
 
         // Act
-        let limit = write_timeout(len);
+        let limit = LIMITS.write_timeout(len);
 
         // Assert
-        assert_eq!(limit, WRITE_TIMEOUT_BASE + Duration::from_secs(128));
+        assert_eq!(limit, LIMITS.write_timeout_base + Duration::from_secs(128));
     }
 
     #[test]
     fn a_huge_frame_is_capped() {
         // Arrange / Act
-        let limit = write_timeout(usize::MAX / 2);
+        let limit = LIMITS.write_timeout(usize::MAX / 2);
 
         // Assert
-        assert_eq!(limit, WRITE_TIMEOUT_MAX);
+        assert_eq!(limit, LIMITS.write_timeout_max);
     }
 
     #[test]
@@ -253,7 +302,7 @@ mod tests {
         let heard = credit_write_time(t0, started, finished);
 
         // Assert
-        assert!(!peer_silent(heard, finished + Duration::from_secs(15)));
+        assert!(!LIMITS.peer_silent(heard, finished + Duration::from_secs(15)));
     }
 
     #[test]
@@ -263,13 +312,13 @@ mod tests {
         let mut heard = t0;
 
         // Act
-        for second in 1..=PEER_SILENCE_LIMIT.as_secs() {
+        for second in 1..=LIMITS.peer_silence_limit.as_secs() {
             let at = t0 + Duration::from_secs(second);
             heard = credit_write_time(heard, at, at);
         }
 
         // Assert
-        assert!(peer_silent(heard, t0 + PEER_SILENCE_LIMIT));
+        assert!(LIMITS.peer_silent(heard, t0 + LIMITS.peer_silence_limit));
     }
 
     #[test]
@@ -278,7 +327,7 @@ mod tests {
         let frame = vec![7u8; 200];
 
         // Act
-        let messages: Vec<_> = ws_messages(frame.clone()).collect();
+        let messages: Vec<_> = LIMITS.ws_messages(frame.clone()).collect();
 
         // Assert
         assert_eq!(messages.len(), 1);
@@ -291,29 +340,77 @@ mod tests {
         let frame: Vec<u8> = (0..1_882_780u32).map(|i| (i % 251) as u8).collect();
 
         // Act
-        let messages: Vec<_> = ws_messages(frame.clone()).collect();
+        let messages: Vec<_> = LIMITS.ws_messages(frame.clone()).collect();
 
         // Assert
-        assert_eq!(messages.len(), frame.len().div_ceil(WS_MESSAGE_MAX_BYTES));
+        assert_eq!(
+            messages.len(),
+            frame.len().div_ceil(LIMITS.message_max_bytes)
+        );
         assert!(messages
             .iter()
-            .all(|m| !m.is_empty() && m.len() <= WS_MESSAGE_MAX_BYTES));
+            .all(|m| !m.is_empty() && m.len() <= LIMITS.message_max_bytes));
         assert_eq!(messages.concat(), frame);
     }
 
     #[test]
-    fn one_message_arrives_every_second_on_the_slowest_live_link() {
+    fn a_game_sets_its_own_message_size() {
+        // Arrange
+        let limits = Limits {
+            message_max_bytes: 100,
+            ..Limits::DEFAULT
+        };
+        let frame = vec![1u8; 250];
+
+        // Act
+        let sizes: Vec<usize> = limits.ws_messages(frame).map(|m| m.len()).collect();
+
+        // Assert
+        assert_eq!(sizes, [100, 100, 50]);
+    }
+
+    #[test]
+    fn a_game_sets_its_own_silence_limit() {
+        // Arrange
+        let limits = Limits {
+            peer_silence_limit: Duration::from_secs(10),
+            ..Limits::DEFAULT
+        };
+        let now = Instant::now();
+
+        // Act
+        let silent = limits.peer_silent(now - Duration::from_secs(10), now);
+
+        // Assert: the default limit is 45 s.
+        assert!(silent);
+    }
+
+    #[test]
+    #[should_panic(expected = "message_max_bytes")]
+    fn a_zero_message_size_is_rejected() {
+        // Arrange
+        let limits = Limits {
+            message_max_bytes: 0,
+            ..Limits::DEFAULT
+        };
+
+        // Act
+        limits.assert_valid();
+    }
+
+    #[test]
+    fn the_defaults_deliver_a_message_every_second_on_the_slowest_live_link() {
         // Arrange / Act
-        let seconds_per_message = WS_MESSAGE_MAX_BYTES as u64 / WRITE_MIN_BYTES_PER_SEC;
+        let seconds_per_message = LIMITS.message_max_bytes as u64 / LIMITS.write_min_bytes_per_sec;
 
         // Assert: well inside the client's 6 s stall display.
         assert!(seconds_per_message <= 1);
     }
 
     #[test]
-    fn pings_are_sent_well_inside_the_silence_limit() {
+    fn the_defaults_ping_well_inside_the_silence_limit() {
         // Arrange / Act
-        let pings_before_drop = PEER_SILENCE_LIMIT.as_secs() / PING_EVERY.as_secs();
+        let pings_before_drop = LIMITS.peer_silence_limit.as_secs() / LIMITS.ping_every.as_secs();
 
         // Assert: two unanswered pings are tolerated before the drop.
         assert!(pings_before_drop >= 3);

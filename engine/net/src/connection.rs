@@ -16,6 +16,8 @@ use std::time::Duration;
 use axum::extract::ws::{CloseFrame, WebSocket};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::liveness::Limits;
+
 /// Rewrites one outbound frame before it is sent.
 pub type FrameTransform = Arc<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
 
@@ -134,17 +136,21 @@ impl Link {
     }
 }
 
-/// Start the I/O pump of `socket`. The pump task is aborted when the
-/// returned [`Link`] is dropped, so the socket never outlives its session.
+/// Start the I/O pump of `socket` within the game's `limits`. The pump task
+/// is aborted when the returned [`Link`] is dropped, so the socket never
+/// outlives its session. Panics on limits the pump cannot run with
+/// ([`Limits::assert_valid`]).
 pub fn open(
     socket: WebSocket,
+    limits: Limits,
     transform: Option<FrameTransform>,
 ) -> (FrameWriter, FrameReader, Link) {
+    limits.assert_valid();
     let (send_tx, send_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (recv_tx, recv_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (close_tx, close_rx) = oneshot::channel::<CloseFrame>();
     let pump = AbortOnDrop(tokio::spawn(async move {
-        crate::liveness::pump(socket, send_rx, recv_tx, close_rx).await;
+        crate::liveness::pump(socket, limits, send_rx, recv_tx, close_rx).await;
     }));
     (
         FrameWriter {

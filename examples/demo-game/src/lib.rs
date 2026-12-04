@@ -107,7 +107,8 @@ pub async fn serve(listener: tokio::net::TcpListener, storage_url: &str) -> Resu
 }
 
 async fn connection(socket: WebSocket, game: Game) {
-    let (mut send, reader, link) = engine_net::connection::open(socket, None);
+    let (mut send, reader, link) =
+        engine_net::connection::open(socket, engine_net::liveness::Limits::DEFAULT, None);
     let mut frames = reader.into_messages();
     match session(&game, &mut send, &mut frames).await {
         Ok(()) => {}
