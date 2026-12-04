@@ -313,6 +313,8 @@ impl Endpoint for DemoEndpoint {
         LinkSetup {
             limits: engine_net::liveness::Limits::DEFAULT,
             transform: None,
+            // demo-grid's own clients may speak either protocol.
+            plain: engine_net::connection::PlainLinks::Serve,
             context: (),
         }
     }

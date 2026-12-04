@@ -12,3 +12,6 @@ tracing      = { workspace = true }
 axum         = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 engine-wire  = { path = "../wire" }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"

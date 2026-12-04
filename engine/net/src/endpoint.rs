@@ -44,6 +44,9 @@ pub struct LinkSetup<C> {
     /// Applied to every outbound frame (for example per-recipient
     /// localization).
     pub transform: Option<FrameTransform>,
+    /// Whether clients without the engine envelope are still served
+    /// (retiring older clients: [`crate::connection::PlainLinks::Refuse`]).
+    pub plain: crate::connection::PlainLinks,
     /// The game's own per-connection state, handed to [`Endpoint::run`]
     /// and [`Endpoint::finish`].
     pub context: C,
@@ -123,7 +126,8 @@ async fn answer<E: Endpoint>(
 
 async fn serve<E: Endpoint>(endpoint: Arc<E>, ticket: E::Ticket, socket: WebSocket) {
     let setup = endpoint.open().await;
-    let (send, recv, link) = crate::connection::open(socket, setup.limits, setup.transform);
+    let (send, recv, link) =
+        crate::connection::open(socket, setup.limits, setup.transform, setup.plain);
     let context = setup.context;
     let slot = Arc::new(OnceLock::new());
     let task = tokio::spawn({

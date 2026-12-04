@@ -133,6 +133,10 @@ pub fn credit_write_time(last_heard: Instant, started: Instant, finished: Instan
 /// Close code 1012 (Service Restart): the client reconnects quietly.
 pub const RESTART_CLOSE_CODE: u16 = 1012;
 
+/// The close code after [`crate::connection::PlainLinks::Refuse`]'s notice
+/// (WebSocket 1008, policy violation): the client is too old to be served.
+pub const PLAIN_REFUSED_CLOSE_CODE: u16 = 1008;
+
 async fn send_bounded(socket: &mut WebSocket, limits: &Limits, message: Message) -> bool {
     // Only binary frames carry game data; control frames are tiny.
     let len = match &message {
@@ -160,6 +164,7 @@ pub use engine_wire::protocol::{Incoming, Protocol};
 pub async fn pump(
     mut socket: WebSocket,
     limits: Limits,
+    plain: crate::connection::PlainLinks,
     mut outbound: mpsc::UnboundedReceiver<Vec<u8>>,
     inbound: mpsc::UnboundedSender<Vec<u8>>,
     mut close: oneshot::Receiver<CloseFrame>,
@@ -188,7 +193,29 @@ pub async fn pump(
                 last_heard = Instant::now();
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
-                        match protocol.incoming(&bytes) {
+                        let incoming = protocol.incoming(&bytes);
+                        // An older client (no envelope) the game no longer
+                        // serves gets the game's notice instead.
+                        if let (Protocol::Plain, crate::connection::PlainLinks::Refuse(notice)) =
+                            (&protocol, &plain)
+                        {
+                            tracing::info!("[ws] refused a client without the engine envelope");
+                            if send_bounded(&mut socket, &limits, Message::Binary(notice.clone().into()))
+                                .await
+                            {
+                                let _ = send_bounded(
+                                    &mut socket,
+                                    &limits,
+                                    Message::Close(Some(CloseFrame {
+                                        code: PLAIN_REFUSED_CLOSE_CODE,
+                                        reason: "client update required".into(),
+                                    })),
+                                )
+                                .await;
+                            }
+                            break;
+                        }
+                        match incoming {
                             Incoming::Game(frame) => {
                                 let _ = inbound.send(frame);
                             }

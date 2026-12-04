@@ -21,6 +21,20 @@ use crate::liveness::Limits;
 /// Rewrites one outbound frame before it is sent.
 pub type FrameTransform = Arc<dyn Fn(Vec<u8>) -> Vec<u8> + Send + Sync>;
 
+/// What a connection does with a client that does not speak the engine
+/// envelope (`engine_wire::protocol::Protocol::Plain`): an older client
+/// that predates it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PlainLinks {
+    /// Serve it in the game's own frames.
+    #[default]
+    Serve,
+    /// Answer its first frame with this one, in the game's own format (a
+    /// notice the old client can show, such as "please update"), and close
+    /// the link: the game no longer serves clients that old.
+    Refuse(Vec<u8>),
+}
+
 /// Aborts the wrapped task when dropped, also during a panic unwind.
 pub struct AbortOnDrop(pub tokio::task::JoinHandle<()>);
 
@@ -144,13 +158,14 @@ pub fn open(
     socket: WebSocket,
     limits: Limits,
     transform: Option<FrameTransform>,
+    plain: PlainLinks,
 ) -> (FrameWriter, FrameReader, Link) {
     limits.assert_valid();
     let (send_tx, send_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (recv_tx, recv_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (close_tx, close_rx) = oneshot::channel::<CloseFrame>();
     let pump = AbortOnDrop(tokio::spawn(async move {
-        crate::liveness::pump(socket, limits, send_rx, recv_tx, close_rx).await;
+        crate::liveness::pump(socket, limits, plain, send_rx, recv_tx, close_rx).await;
     }));
     (
         FrameWriter {
