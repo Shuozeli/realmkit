@@ -523,3 +523,53 @@ async fn next_combat_or_move(client: &mut Client) -> S2c {
         }
     }
 }
+
+/// Whether the server closes `client` (heartbeats aside) within 5 s.
+async fn closed(client: &mut Client) -> bool {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), client.next()).await {
+            Err(_) => return false,
+            Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => return true,
+            Ok(Some(Ok(_))) => continue,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_command_before_logging_in_closes_the_connection() {
+    // Arrange
+    let server = Server::start().await;
+    let mut client = server.connect().await;
+
+    // Act
+    send(
+        &mut client,
+        C2s::Say {
+            text: "too early".into(),
+        },
+    )
+    .await;
+
+    // Assert
+    assert!(closed(&mut client).await);
+}
+
+#[tokio::test]
+async fn logging_in_again_while_playing_closes_the_connection() {
+    // Arrange
+    let server = Server::start().await;
+    let (mut client, _) = log_in(&server, "bea", "pw").await;
+
+    // Act
+    send(
+        &mut client,
+        C2s::Login {
+            name: "bea".into(),
+            password: "pw".into(),
+        },
+    )
+    .await;
+
+    // Assert
+    assert!(closed(&mut client).await);
+}

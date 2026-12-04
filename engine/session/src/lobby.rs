@@ -13,7 +13,7 @@ use std::future::Future;
 
 use anyhow::Result;
 
-use crate::commands::{Phase, Registry, Route};
+use crate::commands::{OutOfPhase, Phase, Registry, Route};
 
 /// What a login-phase command did.
 #[derive(Debug)]
@@ -96,8 +96,10 @@ pub async fn run<L: Lobby>(
     let account = loop {
         let frame = lobby.next_frame().await?;
         let command = lobby.decode(&frame)?;
-        let Some(handler) = allowed(commands, L::name(&command), Phase::Login) else {
-            continue;
+        let handler = match gate(commands, L::name(&command), Phase::Login) {
+            Gate::Run(handler) => handler,
+            Gate::Ignore => continue,
+            Gate::Disconnect => return Ok(Admitted::Left),
         };
         match lobby.login(handler, command, &frame).await? {
             LoginStep::Continue => {}
@@ -111,8 +113,10 @@ pub async fn run<L: Lobby>(
     loop {
         let frame = lobby.next_frame().await?;
         let command = lobby.decode(&frame)?;
-        let Some(handler) = allowed(commands, L::name(&command), Phase::CharacterSelect) else {
-            continue;
+        let handler = match gate(commands, L::name(&command), Phase::CharacterSelect) {
+            Gate::Run(handler) => handler,
+            Gate::Ignore => continue,
+            Gate::Disconnect => return Ok(Admitted::Left),
         };
         match lobby.select(&account, handler, command).await? {
             SelectStep::Continue => {}
@@ -122,23 +126,55 @@ pub async fn run<L: Lobby>(
     }
 }
 
-/// The handler of `name` in `phase`, or `None` when the phase ignores it.
-pub fn allowed<H: Copy>(commands: &Registry<H>, name: &str, phase: Phase) -> Option<H> {
-    match commands.route(name, phase) {
-        Route::Run(entry) => Some(entry.handler),
-        Route::WrongPhase { name, allowed } => {
+/// What the phase gate does with one command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate<H> {
+    /// Run this handler.
+    Run(H),
+    /// Drop the command; the connection stays.
+    Ignore,
+    /// Close the connection (the table's [`OutOfPhase::Disconnect`]).
+    Disconnect,
+}
+
+/// The phase gate: what to do with the command called `name` in `phase`.
+/// Every loop that reads commands (login, character select, in world) uses
+/// it, so a game's [`Registry::out_of_phase`] applies everywhere.
+pub fn gate<H: Copy>(commands: &Registry<H>, name: &str, phase: Phase) -> Gate<H> {
+    let route = commands.route(name, phase);
+    let (name, allowed) = match route {
+        Route::Run(entry) => return Gate::Run(entry.handler),
+        Route::WrongPhase { name, allowed } => (name, Some(allowed)),
+        Route::Unregistered => (name, None),
+    };
+    match commands.out_of_phase_policy() {
+        OutOfPhase::Ignore => {
             tracing::debug!(
                 command = name,
                 ?phase,
                 ?allowed,
                 "command ignored in this phase"
             );
-            None
+            Gate::Ignore
         }
-        Route::Unregistered => {
-            tracing::debug!(command = name, ?phase, "unregistered command ignored");
-            None
+        OutOfPhase::Disconnect => {
+            tracing::warn!(
+                command = name,
+                ?phase,
+                ?allowed,
+                "command outside its phases; closing the connection"
+            );
+            Gate::Disconnect
         }
+    }
+}
+
+/// The handler of `name` in `phase`, or `None` when the gate does not run
+/// it (ignored or disconnecting).
+pub fn allowed<H: Copy>(commands: &Registry<H>, name: &str, phase: Phase) -> Option<H> {
+    match gate(commands, name, phase) {
+        Gate::Run(handler) => Some(handler),
+        Gate::Ignore | Gate::Disconnect => None,
     }
 }
 
@@ -298,6 +334,63 @@ mod tests {
         // Assert
         assert!(matches!(admitted, Admitted::Left));
         assert_eq!(lobby.calls, ["login:bad"]);
+    }
+
+    #[tokio::test]
+    async fn a_strict_table_closes_the_connection_on_a_command_out_of_phase() {
+        // Arrange: an in-world command before login.
+        let mut lobby = script(&["say", "login", "pick"], true);
+        let mut strict = table();
+        strict.out_of_phase(OutOfPhase::Disconnect);
+
+        // Act
+        let admitted = run(&mut lobby, &strict).await.unwrap();
+
+        // Assert
+        assert!(matches!(admitted, Admitted::Left));
+        assert!(lobby.calls.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_strict_table_closes_the_connection_on_an_unknown_command() {
+        // Arrange: logged in, then a command nobody registered.
+        let mut lobby = script(&["login", "dance", "pick"], true);
+        let mut strict = table();
+        strict.out_of_phase(OutOfPhase::Disconnect);
+
+        // Act
+        let admitted = run(&mut lobby, &strict).await.unwrap();
+
+        // Assert
+        assert!(matches!(admitted, Admitted::Left));
+        assert_eq!(lobby.calls, ["login:login"]);
+    }
+
+    #[test]
+    fn the_gate_runs_ignores_or_disconnects() {
+        // Arrange
+        let lenient = table();
+        let mut strict = table();
+        strict.out_of_phase(OutOfPhase::Disconnect);
+
+        // Act
+        let gates = [
+            gate(&lenient, "say", Phase::InWorld),
+            gate(&lenient, "say", Phase::Login),
+            gate(&strict, "say", Phase::Login),
+            gate(&strict, "dance", Phase::InWorld),
+        ];
+
+        // Assert
+        assert_eq!(
+            gates,
+            [
+                Gate::Run(()),
+                Gate::Ignore,
+                Gate::Disconnect,
+                Gate::Disconnect
+            ]
+        );
     }
 
     #[tokio::test]

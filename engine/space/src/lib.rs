@@ -13,12 +13,16 @@
 //! Every other event of an entity (a chat bubble, an attack) goes to
 //! [`Interest::viewers_of`] it.
 //!
+//! Each viewer's knowledge is an `engine_sync::Known` set.
+//!
 //! The owner of the map's state (for example an `engine_host::Owner`) calls
 //! these from its jobs and routes each change to the viewer's mailbox, so no
 //! per-map broadcast channel is needed. Results are ordered by key, so a
 //! replay sends the same messages in the same order.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use engine_sync::Known;
 
 /// A position on the map, in the game's world units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -88,7 +92,7 @@ struct Entity<K> {
     at: Point,
     /// What this entity, as a viewer, has been told about; `None` for an
     /// entity that does not watch (an NPC, an item).
-    knows: Option<BTreeSet<K>>,
+    knows: Option<Known<K>>,
     /// The viewers that have been told about this entity.
     known_by: BTreeSet<K>,
 }
@@ -167,7 +171,7 @@ impl<K: Ord + Clone> Interest<K> {
             key.clone(),
             Entity {
                 at,
-                knows: viewer.then(BTreeSet::new),
+                knows: viewer.then(Known::new),
                 known_by: BTreeSet::new(),
             },
         );
@@ -261,7 +265,7 @@ impl<K: Ord + Clone> Interest<K> {
                 .get_mut(&viewer)
                 .and_then(|viewer| viewer.knows.as_mut())
             {
-                knows.remove(key);
+                knows.forget(key);
             }
             changes.vanished.push((viewer, key.clone()));
         }
@@ -285,7 +289,7 @@ impl<K: Ord + Clone> Interest<K> {
             .get_mut(viewer)
             .and_then(|viewer| viewer.knows.as_mut())
         {
-            knows.insert(entity.clone());
+            knows.introduce(entity.clone());
         }
         if let Some(entity) = self.entities.get_mut(entity) {
             entity.known_by.insert(viewer.clone());
@@ -298,7 +302,7 @@ impl<K: Ord + Clone> Interest<K> {
             .get_mut(viewer)
             .and_then(|viewer| viewer.knows.as_mut())
         {
-            knows.remove(entity);
+            knows.forget(entity);
         }
         if let Some(entity) = self.entities.get_mut(entity) {
             entity.known_by.remove(viewer);

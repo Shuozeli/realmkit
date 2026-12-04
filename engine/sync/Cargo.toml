@@ -1,0 +1,8 @@
+[package]
+name        = "engine-sync"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "Engine: what each client has been told (per-client known sets and the introductions and removals that keep them right)."
+
+[dependencies]

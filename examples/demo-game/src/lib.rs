@@ -30,8 +30,8 @@ use engine_host::{Options, Owner};
 use engine_net::endpoint::{Accepted, Endpoint, LinkSetup, Refusal};
 use engine_persist::sqlite::Schema;
 use engine_persist::write_behind::{Batch, WriteBehind, Written};
-use engine_session::commands::{Domain, Phase, Phases, Registry};
-use engine_session::lobby::{Admitted, LoginStep, SelectStep};
+use engine_session::commands::{Domain, OutOfPhase, Phase, Phases, Registry};
+use engine_session::lobby::{Admitted, Gate, LoginStep, SelectStep};
 use engine_session::online::Online;
 use engine_session::{
     Encode, EventSource, Flow, HandlerIo, SessionHandler, Signal, Sources, Timer,
@@ -68,10 +68,12 @@ const SCHEMA: Schema = Schema {
 };
 
 /// demo-grid's command table: logging in is the only thing a new
-/// connection may do; the rest needs a logged-in player.
+/// connection may do; the rest needs a logged-in player. A command outside
+/// its phase closes the connection: the demo's clients never send one.
 static COMMANDS: std::sync::LazyLock<Registry<()>> = std::sync::LazyLock::new(|| {
     let mut registry = Registry::new();
     registry
+        .out_of_phase(OutOfPhase::Disconnect)
         .register("Login", Phases::LOGIN, Domain::Connection, ())
         .register("Say", Phases::IN_WORLD, Domain::Realm, ())
         .register("Move", Phases::IN_WORLD, Domain::Map, ())
@@ -80,8 +82,8 @@ static COMMANDS: std::sync::LazyLock<Registry<()>> = std::sync::LazyLock::new(||
     registry
 });
 
-fn allowed(message: &C2s, phase: Phase) -> bool {
-    engine_session::lobby::allowed(&COMMANDS, message.name(), phase).is_some()
+fn gate(message: &C2s, phase: Phase) -> Gate<()> {
+    engine_session::lobby::gate(&COMMANDS, message.name(), phase)
 }
 
 /// Who is online (`engine_session::online`: in this demo the account is the
@@ -592,8 +594,10 @@ impl SessionHandler for DemoSession {
         let Ok(message) = C2s::decode(&frame) else {
             return Flow::Leave;
         };
-        if !allowed(&message, Phase::InWorld) {
-            return Flow::Continue;
+        match gate(&message, Phase::InWorld) {
+            Gate::Run(()) => {}
+            Gate::Ignore => return Flow::Continue,
+            Gate::Disconnect => return Flow::Leave,
         }
         let name = self.name.clone();
         // One room job applies the command and sends each player what it

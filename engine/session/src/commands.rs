@@ -85,16 +85,31 @@ pub enum Route<'r, H> {
     Unregistered,
 }
 
+/// What happens to a command that arrives outside its phases, or that is not
+/// registered at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutOfPhase {
+    /// Drop the command and keep the connection (a game whose clients may
+    /// still send commands early or late).
+    #[default]
+    Ignore,
+    /// Close the connection: a client that sends it is broken or hostile
+    /// (Veloren).
+    Disconnect,
+}
+
 /// A game's command table, built once at start-up.
 #[derive(Debug, Clone)]
 pub struct Registry<H> {
     entries: HashMap<&'static str, Entry<H>>,
+    out_of_phase: OutOfPhase,
 }
 
 impl<H> Default for Registry<H> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            out_of_phase: OutOfPhase::default(),
         }
     }
 }
@@ -124,6 +139,17 @@ impl<H> Registry<H> {
         );
         assert!(previous.is_none(), "command {name:?} registered twice");
         self
+    }
+
+    /// Choose what happens to commands outside their phases.
+    pub fn out_of_phase(&mut self, policy: OutOfPhase) -> &mut Self {
+        self.out_of_phase = policy;
+        self
+    }
+
+    /// What happens to commands outside their phases.
+    pub fn out_of_phase_policy(&self) -> OutOfPhase {
+        self.out_of_phase
     }
 
     /// Where the command called `name` goes in `phase`.
