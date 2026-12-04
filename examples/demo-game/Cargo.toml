@@ -15,6 +15,7 @@ engine-host    = { path = "../../engine/host" }
 engine-net     = { path = "../../engine/net" }
 engine-persist = { path = "../../engine/persist" }
 engine-session = { path = "../../engine/session" }
+engine-space   = { path = "../../engine/space" }
 anyhow   = { workspace = true }
 tokio    = { workspace = true }
 tracing  = { workspace = true }

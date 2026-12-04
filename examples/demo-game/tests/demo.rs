@@ -94,7 +94,15 @@ async fn players_see_each_others_chat_and_moves() {
     .await;
     send(&mut ann, C2s::Move { dx: 1, dy: -1 }).await;
 
-    // Assert
+    // Assert: bob was introduced to ann on entering, then sees her.
+    assert_eq!(
+        next(&mut bob).await,
+        S2c::Appeared {
+            name: "ann".into(),
+            x: 16,
+            y: 16
+        }
+    );
     assert_eq!(
         next(&mut bob).await,
         S2c::Said {
@@ -110,6 +118,92 @@ async fn players_see_each_others_chat_and_moves() {
             y: 15
         }
     );
+}
+
+#[tokio::test]
+async fn players_only_see_each_other_within_view() {
+    // Arrange: both start in the middle and see each other.
+    let server = Server::start().await;
+    let (mut ann, _) = log_in(&server, "ann", "pw-a").await;
+    let (mut bob, _) = log_in(&server, "bob", "pw-b").await;
+    assert!(matches!(next(&mut ann).await, S2c::Appeared { .. }));
+    assert!(matches!(next(&mut bob).await, S2c::Appeared { .. }));
+
+    // Act: bob walks out of view; ann moves while he cannot see her; bob
+    // walks back.
+    send(&mut bob, C2s::Move { dx: 15, dy: 0 }).await;
+    let bob_left = (next(&mut bob).await, next(&mut bob).await);
+    let ann_lost = next(&mut ann).await;
+    send(&mut ann, C2s::Move { dx: 1, dy: 0 }).await;
+    let _ = next(&mut ann).await;
+    send(&mut bob, C2s::Say { text: "?".into() }).await;
+    let bob_heard = next(&mut bob).await;
+    send(&mut bob, C2s::Move { dx: -10, dy: 0 }).await;
+    let bob_back = (next(&mut bob).await, next(&mut bob).await);
+    let ann_said_to = next(&mut ann).await;
+    let ann_sees = next(&mut ann).await;
+
+    // Assert
+    let at = |name: &str, x, y| S2c::Moved {
+        name: name.into(),
+        x,
+        y,
+    };
+    assert_eq!(
+        bob_left,
+        (at("bob", 31, 16), S2c::Vanished { name: "ann".into() })
+    );
+    assert_eq!(ann_lost, S2c::Vanished { name: "bob".into() });
+    assert_eq!(
+        bob_heard,
+        S2c::Said {
+            name: "bob".into(),
+            text: "?".into()
+        },
+        "ann's move must not reach bob out of view"
+    );
+    assert_eq!(
+        bob_back,
+        (
+            at("bob", 21, 16),
+            S2c::Appeared {
+                name: "ann".into(),
+                x: 17,
+                y: 16
+            }
+        )
+    );
+    assert_eq!(
+        (ann_said_to, ann_sees),
+        (
+            S2c::Said {
+                name: "bob".into(),
+                text: "?".into()
+            },
+            S2c::Appeared {
+                name: "bob".into(),
+                x: 21,
+                y: 16
+            }
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_leaving_player_vanishes_for_those_who_saw_them() {
+    // Arrange
+    let server = Server::start().await;
+    let (mut ann, _) = log_in(&server, "ann", "pw-a").await;
+    let (mut bob, _) = log_in(&server, "bob", "pw-b").await;
+    let _ = next(&mut ann).await;
+
+    // Act
+    send(&mut bob, C2s::Quit).await;
+    while bob.next().await.is_some() {}
+    let gone = next(&mut ann).await;
+
+    // Assert
+    assert_eq!(gone, S2c::Vanished { name: "bob".into() });
 }
 
 #[tokio::test]

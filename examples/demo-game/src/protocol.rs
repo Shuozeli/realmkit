@@ -16,11 +16,35 @@ pub enum C2s {
 /// Server to client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum S2c {
-    Welcome { x: i32, y: i32 },
-    Refused { reason: String },
-    Said { name: String, text: String },
-    Moved { name: String, x: i32, y: i32 },
-    Heartbeat { sequence: u32 },
+    Welcome {
+        x: i32,
+        y: i32,
+    },
+    Refused {
+        reason: String,
+    },
+    Said {
+        name: String,
+        text: String,
+    },
+    Moved {
+        name: String,
+        x: i32,
+        y: i32,
+    },
+    Heartbeat {
+        sequence: u32,
+    },
+    /// `name` came into this player's view, at `x`, `y`.
+    Appeared {
+        name: String,
+        x: i32,
+        y: i32,
+    },
+    /// `name` left this player's view.
+    Vanished {
+        name: String,
+    },
 }
 
 fn text(bytes: &[u8]) -> Result<String> {
@@ -106,6 +130,15 @@ impl S2c {
             ]
             .concat(),
             S2c::Heartbeat { sequence } => [&[5u8][..], &sequence.to_le_bytes()].concat(),
+            S2c::Appeared { name, x, y } => [
+                &[6u8][..],
+                name.as_bytes(),
+                &[0],
+                &x.to_le_bytes(),
+                &y.to_le_bytes(),
+            ]
+            .concat(),
+            S2c::Vanished { name } => [&[7u8][..], name.as_bytes()].concat(),
         }
     }
 
@@ -137,6 +170,15 @@ impl S2c {
             5 => S2c::Heartbeat {
                 sequence: u32::from_le_bytes(body.try_into().context("short heartbeat")?),
             },
+            6 => {
+                let (name, rest) = split_pair(body)?;
+                S2c::Appeared {
+                    name,
+                    x: i32_at(rest, 0)?,
+                    y: i32_at(rest, 4)?,
+                }
+            }
+            7 => S2c::Vanished { name: text(body)? },
             other => bail!("unknown server message kind {other}"),
         })
     }
@@ -175,6 +217,12 @@ mod tests {
                 y: -2,
             },
             S2c::Heartbeat { sequence: 9 },
+            S2c::Appeared {
+                name: "bob".into(),
+                x: 4,
+                y: -5,
+            },
+            S2c::Vanished { name: "bob".into() },
         ];
 
         // Act

@@ -2,13 +2,16 @@
 //!
 //! Players log in with a name and a password (a new name creates the
 //! player; commands before it are ignored), chat with everyone online, and
-//! walk on a 32 × 32 grid. Each position is queued for the game's SQLite
-//! file every few seconds and written when the player leaves, so a
-//! reconnect continues where it stopped.
+//! walk on a 32 × 32 grid, seeing the players within [`VIEW`] of them. Each
+//! position is queued for the game's SQLite file every few seconds and
+//! written when the player leaves, so a reconnect continues where it
+//! stopped.
 //!
 //! It uses only the engine crates: `engine-net` for the WebSocket endpoint,
 //! the link, the Origin allowlist and the no-JSON contract; `engine-host`
-//! for the room's state owner; `engine-session` for each player's event loop
+//! for the room's state owner; `engine-space` for who sees whom, so each
+//! event goes only to the players that see it; `engine-session` for each
+//! player's event loop
 //! and the command table; `engine-persist` for storage, write-behind saves
 //! and password hashing; `engine-clock` for the autosave timer. If this game
 //! needs something the engine does not offer, the engine is not generic
@@ -32,11 +35,14 @@ use engine_session::lobby::{Admitted, LoginStep, SelectStep};
 use engine_session::{
     Encode, EventSource, Flow, HandlerIo, SessionHandler, Signal, Sources, Timer,
 };
+use engine_space::{Changes, Interest, Point, View};
 use protocol::{C2s, S2c};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 
 /// The grid is `GRID` cells wide and tall.
 pub const GRID: i32 = 32;
+/// A player sees the players up to 8 cells away in each direction.
+pub const VIEW: View = View::new(8, 8);
 /// How often a connected player's position is saved.
 pub const AUTOSAVE: Duration = Duration::from_secs(5);
 /// A client must log in within this time.
@@ -70,16 +76,51 @@ fn allowed(message: &C2s, phase: Phase) -> bool {
     engine_session::lobby::allowed(&COMMANDS, message.name(), phase).is_some()
 }
 
-/// Who is online and the channel every player's events go out on.
+/// Who is online, and where (`engine_space::Interest`). The room sends
+/// every event to the players that see it, through their mailboxes; there
+/// is no channel everyone listens to.
 struct Room {
-    online: HashMap<String, (i32, i32)>,
-    events: broadcast::Sender<S2c>,
+    online: HashMap<String, mpsc::UnboundedSender<S2c>>,
+    space: Interest<String>,
+}
+
+impl Room {
+    fn send(&self, to: &str, message: S2c) {
+        if let Some(mail) = self.online.get(to) {
+            let _ = mail.send(message);
+        }
+    }
+
+    /// Send what `changes` mean for the viewers: who came into view (with
+    /// their position), who left it, and `moved` to those watching a move.
+    fn publish(&self, changes: Changes<String>, moved: Option<&S2c>) {
+        for (viewer, entity) in changes.appeared {
+            if let Some(at) = self.space.position(&entity) {
+                let (x, y) = (at.x, at.y);
+                self.send(&viewer, S2c::Appeared { name: entity, x, y });
+            }
+        }
+        for (viewer, entity) in changes.vanished {
+            self.send(&viewer, S2c::Vanished { name: entity });
+        }
+        if let Some(moved) = moved {
+            for viewer in changes.moved_for {
+                self.send(&viewer, moved.clone());
+            }
+        }
+    }
+}
+
+/// A player who entered the room: where, and the mailbox its session reads.
+struct Entered {
+    position: (i32, i32),
+    mail: mpsc::UnboundedReceiver<S2c>,
 }
 
 #[derive(Clone)]
 struct Game {
-    /// Who is online and the event channel, owned by one task
-    /// (`engine_host::Owner`): sessions send it jobs instead of locking.
+    /// Who is online and where, owned by one task (`engine_host::Owner`):
+    /// sessions send it jobs instead of locking.
     room: Owner<Room>,
     storage_url: Arc<str>,
     saves: WriteBehind<Positions>,
@@ -139,13 +180,12 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 /// origins are not admitted (the demo has no web client).
 pub fn app(storage_url: &str, clock: SharedSimulationClock) -> Result<Router> {
     engine_persist::sqlite::connect(storage_url, &SCHEMA).context("open the demo save")?;
-    let (events, _) = broadcast::channel(256);
     let writer_url = storage_url.to_owned();
     let game = Game {
         room: Owner::spawn(
             Room {
                 online: HashMap::new(),
-                events,
+                space: Interest::new(VIEW),
             },
             Options::named("demo-room"),
         )
@@ -237,7 +277,7 @@ impl engine_session::lobby::Lobby for DemoLobby<'_> {
     type Command = C2s;
     type Handler = ();
     type Account = String;
-    type Selection = (i32, i32);
+    type Selection = Entered;
 
     async fn next_frame(&mut self) -> Result<Vec<u8>> {
         tokio::time::timeout_at(self.deadline, self.frames.recv())
@@ -259,12 +299,12 @@ impl engine_session::lobby::Lobby for DemoLobby<'_> {
         _handler: (),
         command: C2s,
         _frame: &[u8],
-    ) -> Result<LoginStep<String, (i32, i32)>> {
+    ) -> Result<LoginStep<String, Entered>> {
         let C2s::Login { name, password } = command else {
             return Ok(LoginStep::Continue);
         };
         match login(self.game, &name, &password).await? {
-            Ok(position) => Ok(LoginStep::Entered(name, position)),
+            Ok(entered) => Ok(LoginStep::Entered(name, entered)),
             Err(reason) => {
                 write(self.send, &S2c::Refused { reason }).await?;
                 Ok(LoginStep::Leave)
@@ -277,7 +317,7 @@ impl engine_session::lobby::Lobby for DemoLobby<'_> {
         _name: &String,
         _handler: (),
         _command: C2s,
-    ) -> Result<SelectStep<(i32, i32)>> {
+    ) -> Result<SelectStep<Entered>> {
         // `Entered` skips character select.
         Ok(SelectStep::Leave)
     }
@@ -294,13 +334,13 @@ async fn session(
         frames: &mut *frames,
         deadline: tokio::time::Instant::now() + LOGIN_TIMEOUT,
     };
-    let (name, position) = match engine_session::lobby::run(&mut lobby, &COMMANDS).await? {
-        Admitted::Play(name, position) => (name, position),
-        Admitted::Left => return Ok(()),
-    };
-    // Subscribe before the welcome: everything said after the client has
-    // seen it reaches this player.
-    let mut map_events = Some(game.room.run(|room, _| room.events.subscribe()).await?);
+    let (name, Entered { position, mail }) =
+        match engine_session::lobby::run(&mut lobby, &COMMANDS).await? {
+            Admitted::Play(name, entered) => (name, entered),
+            Admitted::Left => return Ok(()),
+        };
+    // The mailbox already holds what this player sees; the session sends it
+    // after the welcome.
     write(
         send,
         &S2c::Welcome {
@@ -315,13 +355,14 @@ async fn session(
         position,
         next_save: game.clock.now() + AUTOSAVE,
     };
+    let mut no_map_channel: Option<broadcast::Receiver<S2c>> = None;
     let result = engine_session::drive(
         &mut player,
         send,
-        &mut map_events,
+        &mut no_map_channel,
         Sources {
             frames,
-            events: &mut NoMail,
+            events: &mut Mailbox(mail),
             takeover: &NoTakeover,
             clock: game.clock.as_ref(),
             idle: IDLE_LIMIT,
@@ -336,19 +377,21 @@ async fn session(
     game.room
         .run(move |room, _| {
             room.online.remove(&leaving);
+            let changes = room.space.leave(&leaving);
+            room.publish(changes, None);
         })
         .await?;
     result?;
     saved
 }
 
-/// Log in, creating the player on first use. The inner error is a refusal
-/// for the client.
+/// Log in, creating the player on first use, and enter the room. The inner
+/// error is a refusal for the client.
 async fn login(
     game: &Game,
     name: &str,
     password: &str,
-) -> Result<std::result::Result<(i32, i32), String>> {
+) -> Result<std::result::Result<Entered, String>> {
     if name.is_empty() || name.len() > 16 || password.is_empty() {
         return Ok(Err("name and password are required".into()));
     }
@@ -396,23 +439,32 @@ async fn login(
             if room.online.contains_key(&name) {
                 return Err("already online".to_owned());
             }
-            room.online.insert(name, position);
-            Ok(position)
+            let (mail, inbox) = mpsc::unbounded_channel();
+            room.online.insert(name.clone(), mail);
+            let changes = room
+                .space
+                .enter(name, Point::new(position.0, position.1), true);
+            room.publish(changes, None);
+            Ok(Entered {
+                position,
+                mail: inbox,
+            })
         })
         .await?)
 }
 
-/// demo-grid has no private mailbox and no takeover.
-struct NoMail;
+/// A player's mailbox: what the room sends this player.
+struct Mailbox(mpsc::UnboundedReceiver<S2c>);
 
-impl EventSource for NoMail {
-    type Event = ();
+impl EventSource for Mailbox {
+    type Event = S2c;
 
-    async fn recv(&mut self) -> Option<()> {
-        std::future::pending().await
+    async fn recv(&mut self) -> Option<S2c> {
+        self.0.recv().await
     }
 }
 
+/// demo-grid has no takeover.
 struct NoTakeover;
 
 impl Signal for NoTakeover {
@@ -438,7 +490,7 @@ impl Encode for S2c {
 impl SessionHandler for DemoSession {
     type Message = S2c;
     type MapEvent = S2c;
-    type Event = ();
+    type Event = S2c;
 
     async fn before_event(&mut self, _io: &mut HandlerIo<'_, Self>) -> Result<()> {
         Ok(())
@@ -459,41 +511,53 @@ impl SessionHandler for DemoSession {
         if !allowed(&message, Phase::InWorld) {
             return Flow::Continue;
         }
-        let event = match message {
-            C2s::Say { text } => S2c::Said {
-                name: self.name.clone(),
-                text,
-            },
+        let name = self.name.clone();
+        // One room job applies the command and sends each player what it
+        // sees, through the mailboxes, so every client observes one order.
+        let published = match message {
+            // Chat reaches everyone online, this player included.
+            C2s::Say { text } => {
+                self.game
+                    .room
+                    .run(move |room, _| {
+                        let said = S2c::Said { name, text };
+                        for mail in room.online.values() {
+                            let _ = mail.send(said.clone());
+                        }
+                    })
+                    .await
+            }
+            // A move reaches this player and the players that see it;
+            // walking in or out of a view introduces or forgets.
             C2s::Move { dx, dy } => {
                 let x = (self.position.0 + i32::from(dx)).clamp(0, GRID - 1);
                 let y = (self.position.1 + i32::from(dy)).clamp(0, GRID - 1);
                 self.position = (x, y);
-                S2c::Moved {
-                    name: self.name.clone(),
-                    x,
-                    y,
-                }
+                self.game
+                    .room
+                    .run(move |room, _| {
+                        let moved = S2c::Moved {
+                            name: name.clone(),
+                            x,
+                            y,
+                        };
+                        room.send(&name, moved.clone());
+                        let changes = room.space.move_to(&name, Point::new(x, y));
+                        room.publish(changes, Some(&moved));
+                    })
+                    .await
             }
             C2s::Quit => return Flow::Leave,
             C2s::Login { .. } => return Flow::Continue,
         };
-        // Everyone online sees it, this player included, through the map
-        // channel, so every client observes one order. One room job records
-        // the position and publishes the event.
-        let (name, position) = (self.name.clone(), self.position);
-        let published = self.game.room.run(move |room, _| {
-            if let Some(online) = room.online.get_mut(&name) {
-                *online = position;
-            }
-            let _ = room.events.send(event);
-        });
-        if published.await.is_err() {
+        if published.is_err() {
             return Flow::Leave;
         }
         Flow::Continue
     }
 
-    async fn on_event(&mut self, _io: &mut HandlerIo<'_, Self>, _event: ()) -> Flow {
+    async fn on_event(&mut self, io: &mut HandlerIo<'_, Self>, event: S2c) -> Flow {
+        io.send.push(event);
         Flow::Continue
     }
 

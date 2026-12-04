@@ -1,0 +1,8 @@
+[package]
+name        = "engine-space"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "Engine: who sees whom on a 2D map (grid cells, view rectangles, per-viewer known sets)."
+
+[dependencies]
