@@ -22,6 +22,8 @@
 //! with the error when `before_event` fails.
 
 pub mod commands;
+pub mod shutdown;
+pub mod takeover;
 
 use std::future::Future;
 use std::time::{Duration, Instant};
