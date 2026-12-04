@@ -1,16 +1,8 @@
-//! Salted Argon2id password hashes (PHC strings). Rows written before
-//! hashing hold the plaintext; `check` reports those so callers can upgrade.
+//! Salted Argon2id password hashes (PHC strings).
 
 use anyhow::{anyhow, Result};
 use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Check {
-    Match,
-    LegacyMatch,
-    Mismatch,
-}
 
 pub fn hash(password: &str) -> Result<String> {
     Ok(Argon2::default()
@@ -19,30 +11,21 @@ pub fn hash(password: &str) -> Result<String> {
         .to_string())
 }
 
-pub fn check(stored: &str, password: &str) -> Check {
-    if stored.starts_with("$argon2") {
-        return match PasswordHash::new(stored) {
-            Ok(parsed)
-                if Argon2::default()
-                    .verify_password(password.as_bytes(), &parsed)
-                    .is_ok() =>
-            {
-                Check::Match
-            }
-            _ => Check::Mismatch,
-        };
-    }
-    // Legacy plaintext row: constant-time compare, then caller rehashes.
-    let (a, b) = (stored.as_bytes(), password.as_bytes());
-    let mut diff = a.len() ^ b.len();
-    for (x, y) in a.iter().zip(b) {
-        diff |= usize::from(x ^ y);
-    }
-    if diff == 0 {
-        Check::LegacyMatch
-    } else {
-        Check::Mismatch
-    }
+/// Whether `stored` is an Argon2 hash, the only kind [`hash`] writes. A game
+/// that still holds rows in an older format checks this before [`verify`].
+pub fn is_hash(stored: &str) -> bool {
+    stored.starts_with("$argon2")
+}
+
+/// Whether `password` matches the Argon2 hash `stored`. Anything that is not
+/// a valid Argon2 hash never matches.
+pub fn verify(stored: &str, password: &str) -> bool {
+    is_hash(stored)
+        && PasswordHash::new(stored).is_ok_and(|parsed| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .is_ok()
+        })
 }
 
 #[cfg(test)]
@@ -55,25 +38,37 @@ mod tests {
         let stored = hash("correct horse").unwrap();
 
         // Act
-        let right = check(&stored, "correct horse");
-        let wrong = check(&stored, "battery staple");
+        let right = verify(&stored, "correct horse");
+        let wrong = verify(&stored, "battery staple");
 
         // Assert
         assert!(stored.starts_with("$argon2id$"));
-        assert_eq!(right, Check::Match);
-        assert_eq!(wrong, Check::Mismatch);
+        assert!(right);
+        assert!(!wrong);
     }
 
     #[test]
-    fn legacy_plaintext_row_is_reported_for_upgrade() {
+    fn a_row_that_is_not_an_argon2_hash_never_matches() {
         // Arrange
-        let stored = "old-pass";
+        let stored = "correct horse";
 
         // Act
-        let result = check(stored, "old-pass");
+        let result = verify(stored, "correct horse");
 
         // Assert
-        assert_eq!(result, Check::LegacyMatch);
-        assert_eq!(check(stored, "old-pas"), Check::Mismatch);
+        assert!(!is_hash(stored));
+        assert!(!result);
+    }
+
+    #[test]
+    fn a_malformed_argon2_string_never_matches() {
+        // Arrange
+        let stored = "$argon2id$not-a-hash";
+
+        // Act
+        let result = verify(stored, "anything");
+
+        // Assert
+        assert!(!result);
     }
 }

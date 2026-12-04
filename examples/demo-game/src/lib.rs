@@ -225,11 +225,9 @@ async fn login(
                 )?;
                 Ok(Some(start))
             }
-            Some((hash, x, y)) => Ok(matches!(
-                engine_persist::password::check(&hash, &owned_password),
-                engine_persist::password::Check::Match
-            )
-            .then_some((x, y))),
+            Some((hash, x, y)) => {
+                Ok(engine_persist::password::verify(&hash, &owned_password).then_some((x, y)))
+            }
         }
     })
     .await??;
