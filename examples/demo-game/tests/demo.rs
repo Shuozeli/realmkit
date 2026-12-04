@@ -394,3 +394,132 @@ async fn a_client_offering_the_engine_subprotocol_gets_the_envelope() {
         S2c::Welcome { .. }
     ));
 }
+
+/// The next message that is not an introduction or a move.
+async fn next_combat(client: &mut Client) -> S2c {
+    loop {
+        match next(client).await {
+            S2c::Appeared { .. } | S2c::Moved { .. } => continue,
+            message => return message,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_melee_hit_reaches_the_attacker_and_the_target() {
+    // Arrange: both start on the same cell.
+    let server = Server::start().await;
+    let (mut ann, _) = log_in(&server, "ann", "pw-a").await;
+    let (mut bob, _) = log_in(&server, "bob", "pw-b").await;
+
+    // Act
+    send(
+        &mut ann,
+        C2s::Attack {
+            target: "bob".into(),
+        },
+    )
+    .await;
+
+    // Assert
+    let hit = S2c::Hit {
+        attacker: "ann".into(),
+        target: "bob".into(),
+        life: demo_game::MAX_LIFE - demo_game::DAMAGE,
+    };
+    assert_eq!(next_combat(&mut ann).await, hit);
+    assert_eq!(next_combat(&mut bob).await, hit);
+}
+
+#[tokio::test]
+async fn three_hits_defeat_the_target_and_bring_it_back_to_the_start() {
+    // Arrange: bob stands on the neighbouring cell.
+    let server = Server::start().await;
+    let (mut ann, _) = log_in(&server, "ann", "pw-a").await;
+    let (mut bob, _) = log_in(&server, "bob", "pw-b").await;
+    send(&mut bob, C2s::Move { dx: 1, dy: 0 }).await;
+    assert_eq!(
+        next_combat_or_move(&mut bob).await,
+        S2c::Moved {
+            name: "bob".into(),
+            x: 17,
+            y: 16
+        }
+    );
+
+    // Act
+    for _ in 0..3 {
+        send(
+            &mut ann,
+            C2s::Attack {
+                target: "bob".into(),
+            },
+        )
+        .await;
+    }
+
+    // Assert
+    let lives: Vec<i32> = [6, 2, 0].to_vec();
+    for life in lives {
+        assert_eq!(
+            next_combat(&mut bob).await,
+            S2c::Hit {
+                attacker: "ann".into(),
+                target: "bob".into(),
+                life
+            }
+        );
+    }
+    assert_eq!(
+        next_combat(&mut bob).await,
+        S2c::Defeated { name: "bob".into() }
+    );
+    assert_eq!(
+        next(&mut bob).await,
+        S2c::Moved {
+            name: "bob".into(),
+            x: demo_game::START.0,
+            y: demo_game::START.1
+        }
+    );
+}
+
+#[tokio::test]
+async fn an_attack_out_of_reach_is_refused() {
+    // Arrange: bob walks two cells away.
+    let server = Server::start().await;
+    let (mut ann, _) = log_in(&server, "ann", "pw-a").await;
+    let (mut bob, _) = log_in(&server, "bob", "pw-b").await;
+    send(&mut bob, C2s::Move { dx: 2, dy: 0 }).await;
+    assert!(matches!(
+        next_combat_or_move(&mut bob).await,
+        S2c::Moved { x: 18, .. }
+    ));
+
+    // Act
+    send(
+        &mut ann,
+        C2s::Attack {
+            target: "bob".into(),
+        },
+    )
+    .await;
+
+    // Assert
+    assert_eq!(
+        next_combat(&mut ann).await,
+        S2c::Refused {
+            reason: "out of reach".into()
+        }
+    );
+}
+
+/// The next message that is not an introduction.
+async fn next_combat_or_move(client: &mut Client) -> S2c {
+    loop {
+        match next(client).await {
+            S2c::Appeared { .. } => continue,
+            message => return message,
+        }
+    }
+}

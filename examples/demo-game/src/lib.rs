@@ -45,6 +45,12 @@ pub const GRID: i32 = 32;
 pub const VIEW: View = View::new(8, 8);
 /// How often a connected player's position is saved.
 pub const AUTOSAVE: Duration = Duration::from_secs(5);
+/// A new player, and a defeated one, starts on this cell.
+pub const START: (i32, i32) = (GRID / 2, GRID / 2);
+/// Life a player has when it enters the room or comes back after a defeat.
+pub const MAX_LIFE: i32 = 10;
+/// What one melee hit takes.
+pub const DAMAGE: i32 = 4;
 /// A client must log in within this time.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// A client must send something at least this often.
@@ -68,6 +74,7 @@ static COMMANDS: std::sync::LazyLock<Registry<()>> = std::sync::LazyLock::new(||
         .register("Login", Phases::LOGIN, Domain::Connection, ())
         .register("Say", Phases::IN_WORLD, Domain::Realm, ())
         .register("Move", Phases::IN_WORLD, Domain::Map, ())
+        .register("Attack", Phases::IN_WORLD, Domain::Map, ())
         .register("Quit", Phases::IN_WORLD, Domain::Connection, ());
     registry
 });
@@ -82,6 +89,8 @@ fn allowed(message: &C2s, phase: Phase) -> bool {
 struct Room {
     online: HashMap<String, mpsc::UnboundedSender<S2c>>,
     space: Interest<String>,
+    /// Life of each player in the room; it is not saved.
+    life: HashMap<String, i32>,
 }
 
 impl Room {
@@ -108,6 +117,70 @@ impl Room {
                 self.send(&viewer, moved.clone());
             }
         }
+    }
+
+    /// `attacker` hits `target` on a neighbouring cell. The hit (and a
+    /// defeat) reaches both and everyone who sees the target; a defeated
+    /// player comes back at [`START`] with full life.
+    fn attack(&mut self, attacker: &str, target: &str) {
+        let (Some(from), Some(to)) = (
+            self.space.position(&attacker.to_owned()),
+            self.space.position(&target.to_owned()),
+        ) else {
+            self.send(
+                attacker,
+                S2c::Refused {
+                    reason: "nobody there".into(),
+                },
+            );
+            return;
+        };
+        if attacker == target || (from.x - to.x).abs() > 1 || (from.y - to.y).abs() > 1 {
+            self.send(
+                attacker,
+                S2c::Refused {
+                    reason: "out of reach".into(),
+                },
+            );
+            return;
+        }
+        let life = self.life.entry(target.to_owned()).or_insert(MAX_LIFE);
+        *life = (*life - DAMAGE).max(0);
+        let left = *life;
+        let mut told: Vec<String> = vec![attacker.to_owned(), target.to_owned()];
+        for viewer in self.space.viewers_of(&target.to_owned()) {
+            if !told.contains(viewer) {
+                told.push(viewer.clone());
+            }
+        }
+        let hit = S2c::Hit {
+            attacker: attacker.to_owned(),
+            target: target.to_owned(),
+            life: left,
+        };
+        for to in &told {
+            self.send(to, hit.clone());
+        }
+        if left > 0 {
+            return;
+        }
+        let defeated = S2c::Defeated {
+            name: target.to_owned(),
+        };
+        for to in &told {
+            self.send(to, defeated.clone());
+        }
+        self.life.insert(target.to_owned(), MAX_LIFE);
+        let moved = S2c::Moved {
+            name: target.to_owned(),
+            x: START.0,
+            y: START.1,
+        };
+        self.send(target, moved.clone());
+        let changes = self
+            .space
+            .move_to(&target.to_owned(), Point::new(START.0, START.1));
+        self.publish(changes, Some(&moved));
     }
 }
 
@@ -186,6 +259,7 @@ pub fn app(storage_url: &str, clock: SharedSimulationClock) -> Result<Router> {
             Room {
                 online: HashMap::new(),
                 space: Interest::new(VIEW),
+                life: HashMap::new(),
             },
             Options::named("demo-room"),
         )
@@ -377,6 +451,7 @@ async fn session(
     game.room
         .run(move |room, _| {
             room.online.remove(&leaving);
+            room.life.remove(&leaving);
             let changes = room.space.leave(&leaving);
             room.publish(changes, None);
         })
@@ -411,7 +486,7 @@ async fn login(
             .ok();
         match stored {
             None => {
-                let start = (GRID / 2, GRID / 2);
+                let start = START;
                 connection.execute(
                     "INSERT INTO players (name, password, x, y) VALUES (?1, ?2, ?3, ?4)",
                     rusqlite::params![
@@ -441,6 +516,7 @@ async fn login(
             }
             let (mail, inbox) = mpsc::unbounded_channel();
             room.online.insert(name.clone(), mail);
+            room.life.insert(name.clone(), MAX_LIFE);
             let changes = room
                 .space
                 .enter(name, Point::new(position.0, position.1), true);
@@ -549,6 +625,13 @@ impl SessionHandler for DemoSession {
                     })
                     .await
             }
+            // A hit reaches both players and those who see the target.
+            C2s::Attack { target } => {
+                self.game
+                    .room
+                    .run(move |room, _| room.attack(&name, &target))
+                    .await
+            }
             C2s::Quit => return Flow::Leave,
             C2s::Login { .. } => return Flow::Continue,
         };
@@ -559,6 +642,12 @@ impl SessionHandler for DemoSession {
     }
 
     async fn on_event(&mut self, io: &mut HandlerIo<'_, Self>, event: S2c) -> Flow {
+        // The room moves a defeated player back to the start cell.
+        if let S2c::Moved { name, x, y } = &event {
+            if *name == self.name {
+                self.position = (*x, *y);
+            }
+        }
         io.send.push(event);
         Flow::Continue
     }

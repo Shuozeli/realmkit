@@ -1,12 +1,15 @@
 # demo-grid
 
 The engine's second game: players log in with a name and a password (a new
-name creates the player), chat with everyone online and walk on a 32 × 32
-grid. Positions are saved in the game's own SQLite file every 5 seconds and
-when a player leaves.
+name creates the player), chat with everyone online, walk on a 32 × 32 grid
+and hit a player on a neighbouring cell (three hits defeat it and send it
+back to the start cell with full life). Players see each other within 8
+cells (`engine-space`). Positions are saved in the game's own SQLite file
+every 5 seconds and when a player leaves.
 
 It uses only the engine crates (`engine-clock`, `engine-net`,
-`engine-persist`, `engine-session`); `tools/check_engine_boundary.py` fails
+`engine-persist`, `engine-session`, `engine-host`, `engine-space`);
+`tools/check_engine_boundary.py` fails
 if it ever depends on anything outside the engine. See
 [docs/design/engine-framework.md](../../../docs/design/engine-framework.md).
 

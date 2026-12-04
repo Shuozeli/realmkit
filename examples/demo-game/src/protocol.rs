@@ -7,9 +7,21 @@ use anyhow::{bail, Context, Result};
 /// Client to server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum C2s {
-    Login { name: String, password: String },
-    Say { text: String },
-    Move { dx: i8, dy: i8 },
+    Login {
+        name: String,
+        password: String,
+    },
+    Say {
+        text: String,
+    },
+    Move {
+        dx: i8,
+        dy: i8,
+    },
+    /// Hit `target`, who must stand on a neighbouring cell.
+    Attack {
+        target: String,
+    },
     Quit,
 }
 
@@ -45,6 +57,16 @@ pub enum S2c {
     Vanished {
         name: String,
     },
+    /// `attacker` hit `target`, who has `life` left.
+    Hit {
+        attacker: String,
+        target: String,
+        life: i32,
+    },
+    /// `name` lost all life; it comes back at the start cell with full life.
+    Defeated {
+        name: String,
+    },
 }
 
 fn text(bytes: &[u8]) -> Result<String> {
@@ -66,7 +88,7 @@ fn i32_at(bytes: &[u8], at: usize) -> Result<i32> {
 
 impl C2s {
     /// Every command's name, as [`C2s::name`] gives it.
-    pub const NAMES: [&'static str; 4] = ["Login", "Say", "Move", "Quit"];
+    pub const NAMES: [&'static str; 5] = ["Login", "Say", "Move", "Attack", "Quit"];
 
     /// The command's name, for the command table.
     pub fn name(&self) -> &'static str {
@@ -74,6 +96,7 @@ impl C2s {
             C2s::Login { .. } => "Login",
             C2s::Say { .. } => "Say",
             C2s::Move { .. } => "Move",
+            C2s::Attack { .. } => "Attack",
             C2s::Quit => "Quit",
         }
     }
@@ -86,6 +109,7 @@ impl C2s {
             C2s::Say { text } => [&[2u8][..], text.as_bytes()].concat(),
             C2s::Move { dx, dy } => vec![3, *dx as u8, *dy as u8],
             C2s::Quit => vec![4],
+            C2s::Attack { target } => [&[5u8][..], target.as_bytes()].concat(),
         }
     }
 
@@ -108,6 +132,9 @@ impl C2s {
                 _ => bail!("malformed move"),
             },
             4 => C2s::Quit,
+            5 => C2s::Attack {
+                target: text(body)?,
+            },
             other => bail!("unknown client message kind {other}"),
         })
     }
@@ -139,6 +166,20 @@ impl S2c {
             ]
             .concat(),
             S2c::Vanished { name } => [&[7u8][..], name.as_bytes()].concat(),
+            S2c::Hit {
+                attacker,
+                target,
+                life,
+            } => [
+                &[8u8][..],
+                attacker.as_bytes(),
+                &[0],
+                target.as_bytes(),
+                &[0],
+                &life.to_le_bytes(),
+            ]
+            .concat(),
+            S2c::Defeated { name } => [&[9u8][..], name.as_bytes()].concat(),
         }
     }
 
@@ -179,6 +220,16 @@ impl S2c {
                 }
             }
             7 => S2c::Vanished { name: text(body)? },
+            8 => {
+                let (attacker, rest) = split_pair(body)?;
+                let (target, rest) = split_pair(rest)?;
+                S2c::Hit {
+                    attacker,
+                    target,
+                    life: i32_at(rest, 0)?,
+                }
+            }
+            9 => S2c::Defeated { name: text(body)? },
             other => bail!("unknown server message kind {other}"),
         })
     }
@@ -200,6 +251,9 @@ mod tests {
                 text: "hello 世界".into(),
             },
             C2s::Move { dx: -1, dy: 1 },
+            C2s::Attack {
+                target: "bob".into(),
+            },
             C2s::Quit,
         ];
         let server = [
@@ -223,6 +277,12 @@ mod tests {
                 y: -5,
             },
             S2c::Vanished { name: "bob".into() },
+            S2c::Hit {
+                attacker: "ann".into(),
+                target: "bob".into(),
+                life: 6,
+            },
+            S2c::Defeated { name: "bob".into() },
         ];
 
         // Act
