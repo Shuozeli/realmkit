@@ -16,14 +16,17 @@ engine-net     = { path = "../../engine/net" }
 engine-persist = { path = "../../engine/persist" }
 engine-session = { path = "../../engine/session" }
 engine-space   = { path = "../../engine/space" }
+engine-client  = { path = "../../engine/client" }
+engine-wire    = { path = "../../engine/wire" }
 anyhow   = { workspace = true }
 tokio    = { workspace = true }
 tracing  = { workspace = true }
 tracing-subscriber = { workspace = true }
 axum     = { version = "0.8", features = ["ws"] }
 rusqlite = { version = "=0.37.0", features = ["bundled"] }
-
-[dev-dependencies]
+# The demo client (`client`).
 tokio-tungstenite = "0.29"
 futures-util      = "0.3"
+
+[dev-dependencies]
 uuid              = { workspace = true }

@@ -46,6 +46,12 @@ realmkit was carved out of a working MMORPG server, one piece at a time, while t
 - **Liveness limits** bound writes by size and rate, split large frames, and ping silent peers. A dead link is noticed in seconds, not at the idle limit.
 - **No JSON on the serving boundary.** The axum middleware refuses JSON responses; structured network data uses the game's binary schema.
 
+### Clients (`engine-client`, `engine-wire::link`)
+
+- **Phases on both sides.** A client sends a command only in a phase that takes it. A server that closes the connection on an out-of-phase command (`OutOfPhase::Disconnect`) then never sees one from a well-behaved client. The first game added this after an audit found its client sending in-world hotkeys from the lobby and in-world commands on a socket that was still reconnecting.
+- **Reconnect is the client's job.** The engine gives the backoff. The game decides what to log in with (a remembered token or the password) and what to show meanwhile.
+- **No client framework.** Screens, rendering and the game's protocol stay with the game. The client half is small, synchronous state the game drives from its own loop, so a Bevy client, a WASM facade and a headless test client can all use it.
+
 ## Measured and deferred
 
 - **One owner per map (with a realm owner).** A 16-bot soak ran at 25 Hz with no dropped frames, about 11,000 leases per second, and a peak hold of 11–26 ms. One world owner is enough for now. The trigger is a sustained hold of 30 ms or more, or dropped frames. This is a scaling step, not part of the engine/game boundary: an `Owner` can already host any piece of state.

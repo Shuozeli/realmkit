@@ -18,6 +18,7 @@
 //! needs something the engine does not offer, the engine is not generic
 //! enough yet.
 
+pub mod client;
 pub mod protocol;
 
 use std::collections::HashMap;

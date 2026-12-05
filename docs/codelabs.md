@@ -84,7 +84,17 @@ The game's schema is an `engine_persist::sqlite::Schema` with versioned migratio
 
 A game with transactions that must succeed before it replies uses `engine_persist::writer` instead and applies the result when it comes back.
 
-## 10. Make it yours
+## 10. A client
+
+`src/client.rs` is a complete headless client in about 200 lines:
+
+- **Wire:** it offers the engine envelope and reads frames through `engine_wire::link::ClientLink`.
+- **Phase gate:** it classifies each command (`command_phase`: `Login` in the login phase, everything else in the world). `engine_client::phase::PhaseGate` refuses a command the connection's phase does not take, so `send(Say)` before the welcome returns `SendError::OutOfPhase`.
+- **Reconnect:** when the link drops, `next()` waits `engine_client::reconnect::Reconnect::next_wait()` and logs in again with the same name and password. The new welcome is its next message.
+
+`tests/client.rs` exercises all three against a real server.
+
+## 11. Make it yours
 
 Copy `examples/demo-game` and keep the shape. Grow your own protocol and your own `Room` types, and register every command. Put shared state behind owners and answer each player through its mailbox.
 
