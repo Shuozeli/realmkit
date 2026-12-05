@@ -13,6 +13,7 @@ engine-host      Owner<S, K>: jobs, leases, per-key gates, paced tick, stats
 engine-space     Interest<K>: grid AOI          engine-sync  Known<K>: what a client knows
 engine-persist   SQLite, storage writer, write-behind, passwords, resume tokens
 engine-wire      envelope schema and codec, client link (also used by clients)
+engine-client    client half: connection phase gate, reconnect backoff
 engine-clock     simulation clock, pacing
 ```
 
@@ -46,6 +47,17 @@ Everything else stands alone. No engine crate depends on a game.
 - **Who is online** is an `engine_session::online::Online<L, P>`: a linked session (account, token, link state) or a parked owner without a client, one character per account.
 - **Visibility.** `engine_space::Interest<K>` says who should be told about whom. Each viewer's knowledge is an `engine_sync::Known<K>`.
 - **Storage** never runs inside an owner job. Writes go to `engine_persist::writer` (a dedicated thread) or `write_behind` (batched, retried, with a `flush` barrier), and results come back as events.
+
+## The client half
+
+A game client uses `engine_wire::link::ClientLink` for the wire: it offers the `eng1` subprotocol, reassembles and opens envelope frames, and answers engine pings. `engine_client::phase::PhaseGate` follows the connection's phase:
+
+- connected: logging in;
+- authenticated: on the character list;
+- entered the world: in game;
+- disconnected: no connection.
+
+The gate admits a command only in a phase the server takes it in. The game classifies each command (`CommandPhase`) the way its server's command table does. `engine_client::reconnect::Reconnect` gives the wait before each attempt after a drop (exponential `Backoff`, reset on success). demo-grid's `client::DemoClient` puts the three together.
 
 ## Threads and tasks
 

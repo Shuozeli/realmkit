@@ -9,6 +9,7 @@ realmkit is a server engine for small online games, written in Rust on tokio. It
 - **Area of interest:** who sees whom on a 2D grid, and what each client has been told.
 - **Persistence:** local SQLite with versioned migrations, a storage writer thread, write-behind snapshots, password hashing and resume tokens.
 - **Deterministic simulation clock:** used by the tick and by tests.
+- **The client half:** the connection's phase and what may be sent in it, reconnect backoff, and a client link (envelope, reassembly, ping answers).
 
 It was extracted from a production MMORPG server, [Shuozeli/xlqy](https://github.com/Shuozeli/xlqy), which is its first user. The engine crates never name that game; a second game, `demo-grid` in `examples/demo-game`, is built only on the engine to keep it honest.
 
@@ -24,6 +25,7 @@ It was extracted from a production MMORPG server, [Shuozeli/xlqy](https://github
 | `engine-space` | `Interest<K>`: entities on a grid, view rectangles, who should be told about whom when someone enters, moves or leaves |
 | `engine-sync` | `Known<K>`: what one client has been told, with deterministic introductions and removals |
 | `engine-persist` | SQLite with versioned schemas, `writer` (a storage thread), `write_behind` batches, Argon2 passwords, resume tokens |
+| `engine-client` | The generic half of a game client: the connection's session phase and what may be sent in it (`PhaseGate`), reconnect backoff (`Backoff`, `Reconnect`) |
 
 ## Try it
 
@@ -35,7 +37,7 @@ cargo test --workspace
 DEMO_STORAGE_URL=sqlite:/absolute/path/demo.sqlite3 cargo run --release -p demo-game
 ```
 
-demo-grid listens on `ws://127.0.0.1:7100/ws` (set `DEMO_BIND` to change it). Its protocol is in `examples/demo-game/src/protocol.rs`, and the tests in `examples/demo-game/tests/demo.rs` drive it with real WebSocket clients.
+demo-grid listens on `ws://127.0.0.1:7100/ws` (set `DEMO_BIND` to change it). Its protocol is in `examples/demo-game/src/protocol.rs`. The tests in `examples/demo-game/tests/demo.rs` drive it with real WebSocket clients, and `tests/client.rs` uses its client (`demo_game::client::DemoClient`, built on `engine-client`), which reconnects by itself.
 
 ## Documentation
 

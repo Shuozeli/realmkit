@@ -1,0 +1,8 @@
+[package]
+name        = "engine-client"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "Engine: the generic half of a game client (the connection's session phase and what may be sent in it, reconnect backoff)."
+
+[dependencies]

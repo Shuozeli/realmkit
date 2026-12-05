@@ -227,12 +227,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "engine-client",
  "engine-clock",
  "engine-host",
  "engine-net",
  "engine-persist",
  "engine-session",
  "engine-space",
+ "engine-wire",
  "futures-util",
  "rusqlite",
  "tokio",
@@ -262,6 +264,10 @@ dependencies = [
  "crypto-common 0.2.2",
  "ctutils",
 ]
+
+[[package]]
+name = "engine-client"
+version = "0.1.0"
 
 [[package]]
 name = "engine-clock"
