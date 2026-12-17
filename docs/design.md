@@ -24,7 +24,7 @@ realmkit was carved out of a working MMORPG server, one piece at a time, while t
 
 ### Sessions (`engine-session`)
 
-- `drive` polls its sources in one fixed priority order: takeover, client frames, mailbox, map events, timers, idle, heartbeat. Every game gets the same ordering guarantees.
+- `drive` polls its sources in one fixed priority order: takeover, client frames, mailbox, map events, timers, idle, heartbeat. After 8 frames and events in a row, a due heartbeat or timer goes first, so a busy map never stops a player's timers. Every game gets the same ordering guarantees.
 - **The command table** names every command, the phases it is allowed in (login, character select, in world) and its execution domain.
   - `lobby::gate` is the only gate.
   - A game chooses what happens to a command outside its phases: `OutOfPhase::Ignore` keeps the connection, `OutOfPhase::Disconnect` closes it.

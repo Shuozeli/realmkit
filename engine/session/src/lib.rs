@@ -14,6 +14,11 @@
 //! 6. the inbound idle limit;
 //! 7. the transport heartbeat (wall clock, once per second).
 //!
+//! The order alone would let a steady stream of events hold back the timers
+//! and the heartbeat for good, so it is bounded: after [`MAX_BUSY_TURNS`]
+//! frames and events in a row, the heartbeat and the timers that are due go
+//! first (at most [`MAX_TIMER_TURNS`] timers, then events again).
+//!
 //! Exactly one source is handled per turn; [`SessionHandler::before_event`]
 //! runs before every wait. Handlers never touch the connection: they queue
 //! typed messages in an [`Outbox`], which the driver encodes ([`Encode`])
@@ -34,6 +39,15 @@ use anyhow::Result;
 use engine_clock::SimulationClock;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
+
+/// How many frames and events in a row may go ahead of a due timer or
+/// heartbeat.
+pub const MAX_BUSY_TURNS: u32 = 8;
+
+/// How many due timers in a row may then go ahead of frames and events.
+pub const MAX_TIMER_TURNS: u32 = 8;
+
+const HEARTBEAT_PERIOD: Duration = Duration::from_secs(1);
 
 /// What the loop does after a handler returns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,8 +340,11 @@ where
         idle,
     } = sources;
     let mut heartbeat_sequence: u32 = 0;
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_PERIOD);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_heartbeat = tokio::time::Instant::now();
+    let mut busy_turns: u32 = 0;
+    let mut timer_turns: u32 = 0;
     let mut last_inbound = tokio::time::Instant::now();
     let mut outbox = Outbox::new();
     loop {
@@ -350,9 +367,25 @@ where
             Idle,
             Heartbeat,
         }
+        // Frames and events had their share: what is due goes first.
+        let heartbeat_due = last_heartbeat.elapsed() >= HEARTBEAT_PERIOD;
+        let timer_due = timers.iter().any(|timer| timer.due(clock));
+        if timer_turns >= MAX_TIMER_TURNS || !(heartbeat_due || timer_due) {
+            busy_turns = 0;
+            timer_turns = 0;
+        }
+        let overdue = busy_turns >= MAX_BUSY_TURNS;
         let woke = tokio::select! {
             biased;
             _ = takeover.wait() => Woke::Takeover,
+            _ = std::future::ready(()), if overdue && heartbeat_due => {
+                heartbeat.reset();
+                Woke::Heartbeat
+            }
+            _ = std::future::ready(()), if overdue && timer_due => {
+                timer_turns += 1;
+                Woke::Timer
+            }
             frame = frames.next_frame() => Woke::Frame(frame),
             Some(event) = events.recv() => Woke::Event(event),
             Some(event) = async {
@@ -365,6 +398,9 @@ where
             _ = tokio::time::sleep_until(last_inbound + idle) => Woke::Idle,
             _ = heartbeat.tick() => Woke::Heartbeat,
         };
+        if matches!(woke, Woke::Frame(_) | Woke::Event(_) | Woke::Map(_)) {
+            busy_turns += 1;
+        }
         let flow = match woke {
             Woke::Takeover => handler.on_takeover(&mut io).await,
             Woke::Frame(frame) => {
@@ -385,6 +421,7 @@ where
                 Flow::Leave
             }
             Woke::Heartbeat => {
+                last_heartbeat = tokio::time::Instant::now();
                 heartbeat_sequence = heartbeat_sequence.wrapping_add(1);
                 handler.on_heartbeat(&mut io, heartbeat_sequence).await
             }

@@ -459,3 +459,157 @@ async fn a_lagging_map_subscriber_skips_what_it_lost() {
     assert_eq!(first, Some(3));
     assert_eq!(rest, (Some(4), None));
 }
+
+/// A map whose next event is always ready: a map busier than its session.
+struct Flood(u32);
+
+impl EventSource for Flood {
+    type Event = u32;
+
+    async fn recv(&mut self) -> Option<u32> {
+        self.0 += 1;
+        Some(self.0)
+    }
+}
+
+/// Counts what runs while the map floods; leaves after `leave_after` events.
+#[derive(Default)]
+struct Flooded {
+    events: u32,
+    ticks: u32,
+    heartbeats: u32,
+    /// The timer never catches up: it is due again at once.
+    timer_always_due: bool,
+    timer_at: Option<Instant>,
+    leave_after: u32,
+    longest_timer_run: u32,
+    timer_run: u32,
+}
+
+impl SessionHandler for Flooded {
+    type Message = Vec<u8>;
+    type MapEvent = u32;
+    type MapEvents = Flood;
+    type Event = &'static str;
+
+    async fn before_event(&mut self, _io: &mut HandlerIo<'_, Self>) -> Result<()> {
+        Ok(())
+    }
+
+    async fn timers(&mut self) -> Vec<Timer> {
+        vec![Timer::wall(self.timer_at)]
+    }
+
+    async fn on_takeover(&mut self, _io: &mut HandlerIo<'_, Self>) -> Flow {
+        Flow::Leave
+    }
+
+    async fn on_frame(&mut self, _io: &mut HandlerIo<'_, Self>, _frame: Vec<u8>) -> Flow {
+        Flow::Continue
+    }
+
+    async fn on_event(&mut self, _io: &mut HandlerIo<'_, Self>, _event: &'static str) -> Flow {
+        Flow::Continue
+    }
+
+    async fn on_map_event(&mut self, _io: &mut HandlerIo<'_, Self>, _event: u32) -> Flow {
+        self.events += 1;
+        self.timer_run = 0;
+        // Each event costs real time, as a busy game's does.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        if self.events >= self.leave_after {
+            Flow::Leave
+        } else {
+            Flow::Continue
+        }
+    }
+
+    async fn on_timer(&mut self, _io: &mut HandlerIo<'_, Self>, _index: usize) -> Flow {
+        self.ticks += 1;
+        self.timer_run += 1;
+        self.longest_timer_run = self.longest_timer_run.max(self.timer_run);
+        if !self.timer_always_due {
+            self.timer_at = None;
+        }
+        Flow::Continue
+    }
+
+    fn on_idle(&mut self, _idle: Duration) {}
+
+    async fn on_heartbeat(&mut self, _io: &mut HandlerIo<'_, Self>, _sequence: u32) -> Flow {
+        self.heartbeats += 1;
+        Flow::Continue
+    }
+}
+
+async fn drive_flooded(handler: &mut Flooded) {
+    let (_frame_tx, mut frames) = mpsc::channel(8);
+    let (_events_tx, mut events) = mailbox();
+    let takeover = Takeover::default();
+    let clock = engine_clock::system_clock();
+    let mut send = Vec::new();
+    let mut map_events = Some(Flood(0));
+    drive(
+        handler,
+        &mut send,
+        &mut map_events,
+        Sources {
+            frames: &mut frames,
+            events: &mut events,
+            takeover: &takeover,
+            clock: clock.as_ref(),
+            idle: Duration::from_secs(60),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_map_that_never_goes_quiet_does_not_stop_the_timers() {
+    // Arrange
+    let mut handler = Flooded {
+        timer_at: Some(Instant::now()),
+        leave_after: 100,
+        ..Default::default()
+    };
+
+    // Act
+    drive_flooded(&mut handler).await;
+
+    // Assert
+    assert_eq!(handler.ticks, 1);
+}
+
+#[tokio::test]
+async fn a_map_that_never_goes_quiet_does_not_stop_the_heartbeat() {
+    // Arrange
+    let mut handler = Flooded {
+        leave_after: 1_300,
+        ..Default::default()
+    };
+
+    // Act
+    drive_flooded(&mut handler).await;
+
+    // Assert
+    assert!(handler.heartbeats >= 1);
+}
+
+#[tokio::test]
+async fn a_timer_that_never_catches_up_does_not_stop_the_events() {
+    // Arrange
+    let mut handler = Flooded {
+        timer_at: Some(Instant::now()),
+        timer_always_due: true,
+        leave_after: 100,
+        ..Default::default()
+    };
+
+    // Act
+    drive_flooded(&mut handler).await;
+
+    // Assert
+    assert_eq!(handler.events, 100);
+    assert!(handler.longest_timer_run <= MAX_TIMER_TURNS);
+}
