@@ -34,7 +34,7 @@ Everything else stands alone. No engine crate depends on a game.
    - the server pings the peer and drops one that stays silent too long;
    - closing flushes what is queued and sends a close frame, so a kick reason reaches the client.
 3. **Login and character select.** `engine_session::lobby::run(lobby, &commands)` reads frames, decodes them with the game's decoder, and passes each command through the phase gate (`lobby::gate`). The game's `Lobby::login` and `Lobby::select` hooks reply and say what happens next (`LoginStep`, `SelectStep`). It ends with `Admitted::Play(account, selection)` or `Admitted::Left`.
-4. **In world.** `engine_session::drive(handler, send, map_events, sources)` is the player's event loop. It polls, in a fixed priority order: takeover signal, client frames, the session's mailbox, map events, the game's timers, idle limit, heartbeat. Exactly one source is handled per turn; handlers queue typed messages in an `Outbox`, which the driver encodes and sends in order after each call.
+4. **In world.** `engine_session::drive(handler, send, map_events, sources)` is the player's event loop. It polls, in a fixed priority order: takeover signal, client frames, the session's mailbox, map events, the game's timers, idle limit, heartbeat. The order is bounded, so a steady stream of events cannot hold back the timers and the heartbeat: after 8 frames and events in a row, whatever is due goes first. Exactly one source is handled per turn; handlers queue typed messages in an `Outbox`, which the driver encodes and sends in order after each call.
 5. **Leave.** The handler returns `Flow::Leave`, the client goes away, or a takeover arrives. The game saves, releases the character in the online table, and tells the observers.
 
 ## Who owns what
