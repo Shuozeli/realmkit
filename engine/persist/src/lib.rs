@@ -5,6 +5,7 @@
 //! must see finish on one storage thread ([`writer`]), hashes passwords and
 //! keeps the resume tokens of the automatic reconnect.
 
+pub mod event_log;
 pub mod password;
 pub mod resume_tokens;
 pub mod sqlite;
