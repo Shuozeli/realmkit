@@ -1,0 +1,8 @@
+[package]
+name        = "mmorpg-party"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "MMORPG library: generic server-authoritative party/group registry with leadership, reconnect grace periods, and round-robin rotation."
+
+[dependencies]

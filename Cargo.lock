@@ -741,6 +741,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mmorpg-party"
+version = "0.1.0"
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
