@@ -1,0 +1,8 @@
+[package]
+name        = "mmorpg-guild"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "MMORPG library: generic guild registry with role hierarchy, ordered roster, expiring invites/applications, notice board, and O(1) member lookup."
+
+[dependencies]

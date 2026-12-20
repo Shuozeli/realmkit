@@ -741,6 +741,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mmorpg-guild"
+version = "0.1.0"
+
+[[package]]
 name = "mmorpg-party"
 version = "0.1.0"
 
