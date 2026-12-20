@@ -133,6 +133,16 @@ pub type TradeSides<'a, Id, Item> = (&'a TradeSide<Id, Item>, &'a TradeSide<Id, 
 pub type TradeSidesMut<'a, Id, Item> = (&'a mut TradeSide<Id, Item>, &'a mut TradeSide<Id, Item>);
 
 impl<Id: Eq, Item> TradeSession<Id, Item> {
+    /// Construct a standalone trade session (useful in tests or custom flows).
+    pub fn new(id: TradeId, left: Id, right: Id, max_slots: usize) -> Self {
+        Self {
+            id,
+            left: TradeSide::new(left, max_slots),
+            right: TradeSide::new(right, max_slots),
+            committing: false,
+        }
+    }
+
     /// Whether `player` is one of the two participants.
     pub fn contains(&self, player: &Id) -> bool {
         &self.left.id == player || &self.right.id == player
@@ -319,7 +329,52 @@ impl<Id: Clone + Eq + Hash, Item> TradeRegistry<Id, Item> {
         self.by_player.contains_key(player)
     }
 
-    /// Send a trade invitation from `requester` to `target`.
+    /// Active session ID for `player`, if any.
+    pub fn session_id_for(&self, player: &Id) -> Option<TradeId> {
+        self.by_player.get(player).copied()
+    }
+
+    /// Pending requester who invited `target`, if any.
+    pub fn pending_invite_for(&self, target: &Id) -> Option<&Id> {
+        self.pending_invites.get(target)
+    }
+
+    /// Remove and return the pending requester who invited `target`, if any.
+    pub fn remove_pending_invite(&mut self, target: &Id) -> Option<Id> {
+        self.pending_invites.remove(target)
+    }
+
+    /// Whether `requester` or `target` is involved in any pending invitation
+    /// other than `(target <- requester)`.
+    pub fn has_conflicting_invite(&self, requester: &Id, target: &Id) -> bool {
+        self.pending_invites
+            .iter()
+            .any(|(pending_target, pending_requester)| {
+                (pending_target == requester
+                    || pending_requester == requester
+                    || pending_target == target
+                    || pending_requester == target)
+                    && !(pending_target == target && pending_requester == requester)
+            })
+    }
+
+    /// Drain all pending invitations involving `player`, returning
+    /// `(target, requester)` pairs.
+    pub fn drain_pending_invites_for(&mut self, player: &Id) -> Vec<(Id, Id)> {
+        let cancelled: Vec<(Id, Id)> = self
+            .pending_invites
+            .iter()
+            .filter(|(target, requester)| *target == player || *requester == player)
+            .map(|(target, requester)| (target.clone(), requester.clone()))
+            .collect();
+        for (target, _) in &cancelled {
+            self.pending_invites.remove(target);
+        }
+        cancelled
+    }
+
+    /// Send a trade invitation from `requester` to `target`. Re-sending the
+    /// exact same `(requester, target)` invitation is idempotent.
     pub fn invite(&mut self, requester: Id, target: Id) -> Result<(), TradeError> {
         if requester == target {
             return Err(TradeError::CannotTradeSelf);
@@ -327,7 +382,7 @@ impl<Id: Clone + Eq + Hash, Item> TradeRegistry<Id, Item> {
         if self.is_in_trade(&requester) {
             return Err(TradeError::AlreadyInTrade);
         }
-        if self.is_in_trade(&target) || self.pending_invites.contains_key(&target) {
+        if self.is_in_trade(&target) || self.has_conflicting_invite(&requester, &target) {
             return Err(TradeError::PartnerBusy);
         }
         self.pending_invites.insert(target, requester);
