@@ -34,6 +34,7 @@ Higher-level, game-agnostic state machines that sit above `engine/` and remain d
 | Crate | What it does |
 |---|---|
 | `mmorpg-party` | `PartyRegistry<Id, M, P>`: server-authoritative party/group roster, leadership transfer, reconnect grace slots, display ordering, round-robin rotation, and O(1) member lookup |
+| `mmorpg-trade` | `TradeRegistry<Id, Item>`: two-phase direct player trade escrow with pending invitations, lock/unlock anti-tamper guards, confirmation handshake, and commit lock |
 
 ## Try it
 

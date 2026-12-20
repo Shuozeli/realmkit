@@ -324,6 +324,11 @@ impl<Id: Clone + Eq + Hash, M, P: Default> PartyRegistry<Id, M, P> {
         self.parties.get_mut(&party_id)
     }
 
+    /// Whether `id` is currently holding an absent reconnect grace slot.
+    pub fn is_absent(&self, id: &Id) -> bool {
+        self.absent_index.contains_key(id)
+    }
+
     /// Whether `id` is currently in any party (present or absent in grace).
     pub fn is_in_party(&self, id: &Id) -> bool {
         self.member_index.contains_key(id) || self.absent_index.contains_key(id)
@@ -495,12 +500,24 @@ impl<Id: Clone + Eq + Hash, M, P: Default> PartyRegistry<Id, M, P> {
         Ok(present)
     }
 
-    /// Move a disconnected member into the reconnect grace period.
+    /// Move a disconnected member into the reconnect grace period using the
+    /// registry's configured `grace_period`.
+    pub fn mark_absent(&mut self, member_id: &Id, now: Instant) -> Option<AbsenceOutcome<Id>> {
+        self.mark_absent_with_grace(member_id, now, self.config.grace_period)
+    }
+
+    /// Move a disconnected member into the reconnect grace period with an
+    /// explicit `grace` duration.
     ///
     /// If the leader disconnected and other present members remain, leadership
     /// shifts temporarily to the first present member; `was_leader = true` is
     /// recorded so reconnecting before the deadline restores leadership.
-    pub fn mark_absent(&mut self, member_id: &Id, now: Instant) -> Option<AbsenceOutcome<Id>> {
+    pub fn mark_absent_with_grace(
+        &mut self,
+        member_id: &Id,
+        now: Instant,
+        grace: Duration,
+    ) -> Option<AbsenceOutcome<Id>> {
         let party_id = self.member_index.remove(member_id)?;
         let party = self.parties.get_mut(&party_id)?;
         let index = party.members.iter().position(|m| &m.id == member_id)?;
@@ -516,7 +533,7 @@ impl<Id: Clone + Eq + Hash, M, P: Default> PartyRegistry<Id, M, P> {
             meta: entry.meta,
             index,
             was_leader,
-            deadline: now + self.config.grace_period,
+            deadline: now + grace,
         });
         self.absent_index.insert(member_id.clone(), party_id);
         Some(AbsenceOutcome {
@@ -528,12 +545,13 @@ impl<Id: Clone + Eq + Hash, M, P: Default> PartyRegistry<Id, M, P> {
 
     /// Restore a reconnecting member from their grace slot with updated
     /// metadata. Reinserts them at their saved slot index and restores
-    /// leadership if `was_leader` was set.
+    /// leadership if `was_leader` was set (or if nobody else is present).
     pub fn restore_absent(&mut self, member_id: &Id, fresh_meta: M) -> Option<RestoreOutcome<Id>> {
         let party_id = self.absent_index.remove(member_id)?;
         let party = self.parties.get_mut(&party_id)?;
         let pos = party.absent.iter().position(|a| &a.id == member_id)?;
         let absent = party.absent.remove(pos);
+        let restore_lead = absent.was_leader || party.members.is_empty();
         let insert_at = absent.index.min(party.members.len());
         party.members.insert(
             insert_at,
@@ -543,12 +561,12 @@ impl<Id: Clone + Eq + Hash, M, P: Default> PartyRegistry<Id, M, P> {
             },
         );
         self.member_index.insert(absent.id.clone(), party_id);
-        if absent.was_leader {
+        if restore_lead {
             party.leader = absent.id;
         }
         Some(RestoreOutcome {
             party_id,
-            restored_leader: absent.was_leader,
+            restored_leader: restore_lead,
             present_members: party.present_ids(),
         })
     }
