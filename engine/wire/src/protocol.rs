@@ -10,8 +10,15 @@
 
 use crate::envelope::{self, Envelope};
 
-/// The WebSocket subprotocol that selects the engine envelope.
+/// The WebSocket subprotocol that selects the `eng1` FlatBuffers envelope.
 pub const SUBPROTOCOL: &str = "eng1";
+
+/// The WebSocket subprotocol that selects the compact `eng2` binary framing
+/// (5-byte header: 4-byte LE length + 1-byte tag, zero FlatBuffers wrapper).
+pub const SUBPROTOCOL_V2: &str = "eng2";
+
+/// All supported engine subprotocols in server preference order (`eng2` first).
+pub const SUBPROTOCOLS: &[&str] = &[SUBPROTOCOL_V2, SUBPROTOCOL];
 
 /// The wire protocol of one connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,8 +27,10 @@ pub enum Protocol {
     Undecided,
     /// The game's own frames, as they are.
     Plain,
-    /// Every frame inside the engine envelope.
+    /// Every frame inside the `eng1` FlatBuffers envelope.
     Engine,
+    /// Every frame inside the compact `eng2` 5-byte binary envelope.
+    EngineV2,
 }
 
 /// Plain: a client speaks the envelope only once its handshake says so
@@ -53,7 +62,9 @@ impl Protocol {
     /// when [`SUBPROTOCOL`] was agreed, otherwise decided by the client's
     /// first frame.
     pub fn on_upgrade(selected: Option<&[u8]>) -> Self {
-        if selected == Some(SUBPROTOCOL.as_bytes()) {
+        if selected == Some(SUBPROTOCOL_V2.as_bytes()) {
+            Self::EngineV2
+        } else if selected == Some(SUBPROTOCOL.as_bytes()) {
             Self::Engine
         } else {
             Self::Undecided
@@ -61,10 +72,12 @@ impl Protocol {
     }
 
     /// A client's protocol once its socket opened with `selected` (the
-    /// subprotocol the server answered with, if any): the envelope only when
-    /// the server agreed to [`SUBPROTOCOL`].
+    /// subprotocol the server answered with, if any): the engine protocol only
+    /// when the server agreed to `eng2` or `eng1`.
     pub fn from_handshake(selected: Option<&[u8]>) -> Self {
-        if selected == Some(SUBPROTOCOL.as_bytes()) {
+        if selected == Some(SUBPROTOCOL_V2.as_bytes()) {
+            Self::EngineV2
+        } else if selected == Some(SUBPROTOCOL.as_bytes()) {
             Self::Engine
         } else {
             Self::Plain
@@ -72,7 +85,7 @@ impl Protocol {
     }
 
     pub fn is_engine(&self) -> bool {
-        *self == Self::Engine
+        matches!(self, Self::Engine | Self::EngineV2)
     }
 
     /// Classify an inbound frame. On a server that has not decided yet, the
@@ -96,6 +109,14 @@ impl Protocol {
                 Some(Envelope::Pong(_)) => Incoming::Ignore,
                 None => Incoming::Malformed,
             },
+            Self::EngineV2 => match envelope::open_v2(frame) {
+                Some(Envelope::Game(game)) => Incoming::Game(game),
+                Some(Envelope::Ping(nonce)) => {
+                    Incoming::Answer(envelope::seal_v2(&Envelope::Pong(nonce)))
+                }
+                Some(Envelope::Pong(_)) => Incoming::Ignore,
+                None => Incoming::Malformed,
+            },
         }
     }
 
@@ -105,6 +126,7 @@ impl Protocol {
     pub fn outgoing(&self, frame: Vec<u8>) -> Vec<u8> {
         match self {
             Self::Engine => envelope::wrap_game(frame),
+            Self::EngineV2 => envelope::wrap_game_v2(&frame),
             Self::Plain | Self::Undecided => frame,
         }
     }
@@ -129,6 +151,25 @@ mod tests {
         assert_eq!(incoming, Incoming::Game(PLAIN.to_vec()));
         assert_eq!(protocol, Protocol::Plain);
         assert_eq!(outgoing, [1, 2, 3]);
+    }
+
+    #[test]
+    fn eng2_subprotocol_uses_compact_five_byte_framing_and_answers_pings() {
+        let mut server = Protocol::on_upgrade(Some(SUBPROTOCOL_V2.as_bytes()));
+        let client = Protocol::from_handshake(Some(SUBPROTOCOL_V2.as_bytes()));
+        assert_eq!(server, Protocol::EngineV2);
+        assert_eq!(client, Protocol::EngineV2);
+        assert!(server.is_engine());
+
+        let wire = client.outgoing(vec![10, 20, 30]);
+        assert_eq!(wire.len(), 3 + envelope::V2_HEADER_LEN);
+        assert_eq!(server.incoming(&wire), Incoming::Game(vec![10, 20, 30]));
+
+        let ping = envelope::seal_v2(&Envelope::Ping(77));
+        assert_eq!(
+            server.incoming(&ping),
+            Incoming::Answer(envelope::seal_v2(&Envelope::Pong(77)))
+        );
     }
 
     #[test]

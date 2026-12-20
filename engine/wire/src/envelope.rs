@@ -101,9 +101,76 @@ pub fn seal(envelope: &Envelope) -> Vec<u8> {
     builder.finished_data().to_vec()
 }
 
-/// Wrap one game frame for an engine-protocol client.
+/// Wrap one game frame for an engine-protocol (`eng1`) client.
 pub fn wrap_game(frame: Vec<u8>) -> Vec<u8> {
     seal(&Envelope::Game(frame))
+}
+
+// ── Compact binary v2 framing (`eng2`) ───────────────────────────────────────
+//
+// Wire layout: `[body_len: u32 LE][tag: u8][body...]`
+// - `TAG_GAME (0x01)`: raw game payload bytes (`5 + payload.len()` total,
+//   vs ~48-64 bytes + FlatBufferBuilder allocation in `eng1`).
+// - `TAG_PING (0x02)`: 4-byte LE `u32` nonce (`9` bytes total).
+// - `TAG_PONG (0x03)`: 4-byte LE `u32` nonce (`9` bytes total).
+
+pub const TAG_GAME: u8 = 0x01;
+pub const TAG_PING: u8 = 0x02;
+pub const TAG_PONG: u8 = 0x03;
+pub const V2_HEADER_LEN: usize = 5;
+
+/// Encode `envelope` in the compact `eng2` binary wire format (single allocation).
+pub fn seal_v2(envelope: &Envelope) -> Vec<u8> {
+    match envelope {
+        Envelope::Game(payload) => wrap_game_v2(payload),
+        Envelope::Ping(nonce) => {
+            let mut out = Vec::with_capacity(V2_HEADER_LEN + 4);
+            out.extend_from_slice(&5u32.to_le_bytes());
+            out.push(TAG_PING);
+            out.extend_from_slice(&nonce.to_le_bytes());
+            out
+        }
+        Envelope::Pong(nonce) => {
+            let mut out = Vec::with_capacity(V2_HEADER_LEN + 4);
+            out.extend_from_slice(&5u32.to_le_bytes());
+            out.push(TAG_PONG);
+            out.extend_from_slice(&nonce.to_le_bytes());
+            out
+        }
+    }
+}
+
+/// Wrap one game frame in the compact `eng2` binary format (`5` bytes overhead).
+pub fn wrap_game_v2(frame: &[u8]) -> Vec<u8> {
+    let body_len = (1 + frame.len()) as u32;
+    let mut out = Vec::with_capacity(V2_HEADER_LEN + frame.len());
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.push(TAG_GAME);
+    out.extend_from_slice(frame);
+    out
+}
+
+/// Decode one compact `eng2` binary frame.
+pub fn open_v2(frame: &[u8]) -> Option<Envelope> {
+    if frame.len() < V2_HEADER_LEN {
+        return None;
+    }
+    let declared_len = u32::from_le_bytes(frame[..4].try_into().ok()?) as usize;
+    if declared_len == 0 || frame.len() != 4 + declared_len {
+        return None;
+    }
+    let tag = frame[4];
+    let body = &frame[V2_HEADER_LEN..];
+    match tag {
+        TAG_GAME => Some(Envelope::Game(body.to_vec())),
+        TAG_PING if body.len() == 4 => {
+            Some(Envelope::Ping(u32::from_le_bytes(body.try_into().ok()?)))
+        }
+        TAG_PONG if body.len() == 4 => {
+            Some(Envelope::Pong(u32::from_le_bytes(body.try_into().ok()?)))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -120,6 +187,27 @@ mod tests {
 
         // Assert
         assert_eq!(opened, Some(Envelope::Game(game)));
+    }
+
+    #[test]
+    fn v2_compact_framing_adds_five_bytes_and_round_trips() {
+        let game = vec![9, 0, 0, 0, 1, 2, 3, 4, 5];
+        let wrapped = wrap_game_v2(&game);
+        assert_eq!(wrapped.len(), game.len() + V2_HEADER_LEN);
+        assert_eq!(open_v2(&wrapped), Some(Envelope::Game(game)));
+
+        let ping = seal_v2(&Envelope::Ping(42));
+        assert_eq!(ping.len(), 9);
+        assert_eq!(open_v2(&ping), Some(Envelope::Ping(42)));
+
+        let pong = seal_v2(&Envelope::Pong(99));
+        assert_eq!(pong.len(), 9);
+        assert_eq!(open_v2(&pong), Some(Envelope::Pong(99)));
+
+        // Malformed frames are rejected.
+        assert_eq!(open_v2(&[]), None);
+        assert_eq!(open_v2(&[1, 0, 0, 0, 0xFF]), None);
+        assert_eq!(open_v2(&[5, 0, 0, 0, TAG_PING, 1, 2]), None);
     }
 
     #[test]
