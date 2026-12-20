@@ -1,0 +1,8 @@
+[package]
+name        = "mmorpg-leaderboard"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "MMORPG library: deterministic Top-N leaderboard projection, 1-based rank maps, and live incrementally updated scoreboards."
+
+[dependencies]
