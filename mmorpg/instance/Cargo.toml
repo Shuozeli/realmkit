@@ -1,0 +1,8 @@
+[package]
+name        = "mmorpg-instance"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "MMORPG library: instanced map/dungeon lifecycle registry with owner lookup, occupancy tracking, and idle garbage collection."
+
+[dependencies]

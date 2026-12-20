@@ -22,7 +22,7 @@ It was extracted from a production MMORPG server, [Shuozeli/xlqy](https://github
 | `engine-net` | The game's WebSocket endpoint (`Endpoint`), connection pump, liveness limits, disconnect reasons, Origin allowlist, no-JSON serving guard |
 | `engine-wire` | The wire envelope (`engine.fbs`), protocol negotiation and the client-side link (`ClientLink`); no runtime dependencies, so clients use it too |
 | `engine-session` | `drive`: one connected player's event loop (`SessionHandler`); command table and phase gate (`commands`, `lobby::gate`); login and character-select loop (`lobby`); login rate-limiting and per-IP concurrent session guard (`guard`); online table (`online`); takeover and shutdown |
-| `engine-space` | `Interest<K>`: entities on a grid, view rectangles, who should be told about whom when someone enters, moves or leaves |
+| `engine-space` | `Interest<K>`: entities on a grid, view rectangles, who should be told about whom when someone enters, moves or leaves; `SlotIndex<Id, GroupKey>`: O(1) primary + secondary-group index over `Vec<T>` with `swap_remove` support |
 | `engine-sync` | `Known<K>`: what one client has been told, with deterministic introductions and removals |
 | `engine-persist` | SQLite with versioned schemas, `writer` (a storage thread), `write_behind` batches, Argon2 passwords, resume tokens |
 | `engine-client` | The generic half of a game client: the connection's session phase and what may be sent in it (`PhaseGate`), reconnect backoff (`Backoff`, `Reconnect`) |
@@ -34,6 +34,7 @@ Higher-level, game-agnostic state machines that sit above `engine/` and remain d
 | Crate | What it does |
 |---|---|
 | `mmorpg-guild` | `GuildRegistry<GuildId, PlayerId, MemberMeta, GuildMeta>`: ordered guild roster, role permissions, expiring invitations/applications, bounded notice board, leadership transfer, and O(1) member lookup |
+| `mmorpg-instance` | `InstanceRegistry<Owner, Meta>`: instanced map/dungeon allocation, `<base>@<kind>:<id>` key helpers, owner lookup, occupancy tracking, and idle expiration |
 | `mmorpg-party` | `PartyRegistry<Id, M, P>`: server-authoritative party/group roster, leadership transfer, reconnect grace slots, display ordering, round-robin rotation, and O(1) member lookup |
 | `mmorpg-trade` | `TradeRegistry<Id, Item>`: two-phase direct player trade escrow with pending invitations, lock/unlock anti-tamper guards, confirmation handshake, and commit lock |
 
