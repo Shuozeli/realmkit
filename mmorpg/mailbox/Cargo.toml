@@ -1,0 +1,8 @@
+[package]
+name        = "mmorpg-mailbox"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "MMORPG library: per-player persistent mailbox with attachment rewards, idempotent atomic claiming, expiry, and capacity eviction."
+
+[dependencies]

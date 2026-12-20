@@ -35,6 +35,8 @@ Higher-level, game-agnostic state machines that sit above `engine/` and remain d
 |---|---|
 | `mmorpg-guild` | `GuildRegistry<GuildId, PlayerId, MemberMeta, GuildMeta>`: ordered guild roster, role permissions, expiring invitations/applications, bounded notice board, leadership transfer, and O(1) member lookup |
 | `mmorpg-instance` | `InstanceRegistry<Owner, Meta>`: instanced map/dungeon allocation, `<base>@<kind>:<id>` key helpers, owner lookup, occupancy tracking, and idle expiration |
+| `mmorpg-leaderboard` | `top_n`, `rank_map`, `Leaderboard<Id, Score, Meta>`: deterministic Top-N ranking projections, 1-based rank maps, and live incrementally updated scoreboards |
+| `mmorpg-mailbox` | `Mailbox<Attachment>`: per-player bounded mailbox with reward attachments, idempotent atomic claiming, expiry, and safe deletion |
 | `mmorpg-party` | `PartyRegistry<Id, M, P>`: server-authoritative party/group roster, leadership transfer, reconnect grace slots, display ordering, round-robin rotation, and O(1) member lookup |
 | `mmorpg-trade` | `TradeRegistry<Id, Item>`: two-phase direct player trade escrow with pending invitations, lock/unlock anti-tamper guards, confirmation handshake, and commit lock |
 

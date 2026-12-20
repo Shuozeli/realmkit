@@ -12,6 +12,8 @@ members = [
     "engine/wire",
     "mmorpg/guild",
     "mmorpg/instance",
+    "mmorpg/leaderboard",
+    "mmorpg/mailbox",
     "mmorpg/party",
     "mmorpg/trade",
     "examples/demo-game",
