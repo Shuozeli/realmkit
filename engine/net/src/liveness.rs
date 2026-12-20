@@ -143,10 +143,6 @@ pub fn credit_write_time(last_heard: Instant, started: Instant, finished: Instan
 /// Close code 1012 (Service Restart): the client reconnects quietly.
 pub const RESTART_CLOSE_CODE: u16 = 1012;
 
-/// The close code after [`crate::connection::PlainLinks::Refuse`]'s notice
-/// (WebSocket 1008, policy violation): the client is too old to be served.
-pub const PLAIN_REFUSED_CLOSE_CODE: u16 = 1008;
-
 /// Close code 1008 (Policy Violation) when a peer's bounded outbound queue
 /// fills up because the peer is not reading fast enough.
 pub const SLOW_PEER_CLOSE_CODE: u16 = 1008;
@@ -178,7 +174,6 @@ pub use engine_wire::protocol::{Incoming, Protocol};
 pub async fn pump(
     mut socket: WebSocket,
     limits: Limits,
-    plain: crate::connection::PlainLinks,
     mut outbound: mpsc::Receiver<Bytes>,
     inbound: mpsc::UnboundedSender<Vec<u8>>,
     mut close: oneshot::Receiver<CloseFrame>,
@@ -188,8 +183,6 @@ pub async fn pump(
     let mut ping = tokio::time::interval_at(Instant::now() + limits.ping_every, limits.ping_every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_heard = Instant::now();
-    // Whether the client speaks the engine envelope (`crate::envelope`):
-    // agreed at the upgrade, or decided by its first frame.
     let mut protocol = Protocol::on_upgrade(socket.protocol().map(|value| value.as_bytes()));
     loop {
         tokio::select! {
@@ -210,52 +203,22 @@ pub async fn pump(
                 .await;
                 break;
             }
-            // Outbound: send queued messages to the client.
+            // Outbound: send queued messages to the client in `rk1` framing.
             Some(data) = outbound.recv() => {
                 let started = Instant::now();
-                let sent = match protocol {
-                    Protocol::Plain | Protocol::Undecided => {
-                        send_frame(&mut socket, &limits, data).await
-                    }
-                    Protocol::Engine | Protocol::EngineV2 => {
-                        let wrapped = protocol.outgoing(data.to_vec());
-                        send_frame(&mut socket, &limits, wrapped).await
-                    }
-                };
-                if !sent {
+                let data = protocol.outgoing(data.to_vec());
+                if !send_frame(&mut socket, &limits, data).await {
                     break;
                 }
                 last_heard = credit_write_time(last_heard, started, Instant::now());
             }
-            // Inbound: relay binary frames to game logic; every frame,
+            // Inbound: relay binary `rk1` frames to game logic; every frame,
             // including a pong, proves the peer is alive.
             message = socket.next() => {
                 last_heard = Instant::now();
                 match message {
                     Some(Ok(Message::Binary(bytes))) => {
-                        let incoming = protocol.incoming(&bytes);
-                        // An older client (no envelope) the game no longer
-                        // serves gets the game's notice instead.
-                        if let (Protocol::Plain, crate::connection::PlainLinks::Refuse(notice)) =
-                            (&protocol, &plain)
-                        {
-                            tracing::info!("[ws] refused a client without the engine envelope");
-                            if send_bounded(&mut socket, &limits, Message::Binary(notice.clone().into()))
-                                .await
-                            {
-                                let _ = send_bounded(
-                                    &mut socket,
-                                    &limits,
-                                    Message::Close(Some(CloseFrame {
-                                        code: PLAIN_REFUSED_CLOSE_CODE,
-                                        reason: "client update required".into(),
-                                    })),
-                                )
-                                .await;
-                            }
-                            break;
-                        }
-                        match incoming {
+                        match protocol.incoming(&bytes) {
                             Incoming::Game(frame) => {
                                 let _ = inbound.send(frame);
                             }
@@ -313,16 +276,8 @@ pub async fn pump(
                 // The session ended: deliver what it queued last (a kick
                 // reason, for example), then close with its code.
                 while let Ok(data) = outbound.try_recv() {
-                    let sent = match protocol {
-                        Protocol::Plain | Protocol::Undecided => {
-                            send_frame(&mut socket, &limits, data).await
-                        }
-                        Protocol::Engine | Protocol::EngineV2 => {
-                            let wrapped = protocol.outgoing(data.to_vec());
-                            send_frame(&mut socket, &limits, wrapped).await
-                        }
-                    };
-                    if !sent {
+                    let data = protocol.outgoing(data.to_vec());
+                    if !send_frame(&mut socket, &limits, data).await {
                         return;
                     }
                 }

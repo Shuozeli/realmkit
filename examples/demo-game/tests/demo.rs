@@ -41,7 +41,9 @@ impl Drop for Server {
 
 async fn send(client: &mut Client, message: C2s) {
     client
-        .send(Message::Binary(message.encode().into()))
+        .send(Message::Binary(
+            engine_net::envelope::wrap_game(message.encode()).into(),
+        ))
         .await
         .unwrap();
 }
@@ -55,7 +57,12 @@ async fn next(client: &mut Client) -> S2c {
             .expect("open link")
             .unwrap();
         if let Message::Binary(bytes) = frame {
-            match S2c::decode(&bytes).unwrap() {
+            let Some(engine_net::envelope::Envelope::Game(payload)) =
+                engine_net::envelope::open(&bytes)
+            else {
+                continue;
+            };
+            match S2c::decode(&payload).unwrap() {
                 S2c::Heartbeat { .. } => continue,
                 message => return message,
             }
@@ -264,8 +271,12 @@ async fn the_server_sends_heartbeats_while_the_player_is_idle() {
             .unwrap()
             .unwrap();
         if let Message::Binary(bytes) = frame {
-            if let S2c::Heartbeat { .. } = S2c::decode(&bytes).unwrap() {
-                heartbeats += 1;
+            if let Some(engine_net::envelope::Envelope::Game(payload)) =
+                engine_net::envelope::open(&bytes)
+            {
+                if let S2c::Heartbeat { .. } = S2c::decode(&payload).unwrap() {
+                    heartbeats += 1;
+                }
             }
         }
     }

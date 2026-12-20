@@ -127,56 +127,51 @@ mod tests {
     use super::*;
     use crate::envelope::{open, seal, wrap_game, Envelope};
 
-    fn frame(body: &[u8]) -> Vec<u8> {
-        let mut frame = (body.len() as u32).to_le_bytes().to_vec();
-        frame.extend_from_slice(body);
-        frame
-    }
-
     #[test]
-    fn a_plain_frame_split_across_messages_is_delivered_whole() {
-        // Arrange
-        let mut link = ClientLink::new(Protocol::Plain, 64);
-        let game = frame(b"binary-only");
+    fn a_frame_split_across_messages_is_delivered_whole() {
+        let mut link = ClientLink::new(Protocol::Engine, 64);
+        let wire = wrap_game(b"binary-only".to_vec());
 
-        // Act
-        let first = link.receive(&game[..2]).unwrap();
-        let second = link.receive(&game[2..7]).unwrap();
-        let last = link.receive(&game[7..]).unwrap();
+        let first = link.receive(&wire[..2]).unwrap();
+        let second = link.receive(&wire[2..7]).unwrap();
+        let last = link.receive(&wire[7..]).unwrap();
 
-        // Assert
         assert!(first.is_empty() && second.is_empty());
-        assert_eq!(last, [Received::Game(game)]);
+        assert_eq!(last, [Received::Game(b"binary-only".to_vec())]);
         assert_eq!(link.pending(), 0);
     }
 
     #[test]
     fn coalesced_frames_come_out_in_order_and_a_partial_tail_waits() {
-        // Arrange
-        let mut link = ClientLink::new(Protocol::Plain, 64);
-        let (a, b, c) = (frame(b"a"), frame(b"bc"), frame(b"def"));
+        let mut link = ClientLink::new(Protocol::Engine, 64);
+        let (a, b, c) = (
+            wrap_game(b"a".to_vec()),
+            wrap_game(b"bc".to_vec()),
+            wrap_game(b"def".to_vec()),
+        );
         let message = [a.as_slice(), b.as_slice(), &c[..5]].concat();
 
-        // Act
         let complete = link.receive(&message).unwrap();
         let tail = link.receive(&c[5..]).unwrap();
 
-        // Assert
-        assert_eq!(complete, [Received::Game(a), Received::Game(b)]);
-        assert_eq!(tail, [Received::Game(c)]);
+        assert_eq!(
+            complete,
+            [
+                Received::Game(b"a".to_vec()),
+                Received::Game(b"bc".to_vec()),
+            ]
+        );
+        assert_eq!(tail, [Received::Game(b"def".to_vec())]);
     }
 
     #[test]
     fn engine_frames_are_unwrapped_and_pings_answered() {
-        // Arrange
         let mut link = ClientLink::new(Protocol::Engine, 64);
-        let write = [frame(b"one"), frame(b"two")].concat();
+        let write = b"hello-world".to_vec();
         let message = [wrap_game(write.clone()), seal(&Envelope::Ping(9))].concat();
 
-        // Act
         let received = link.receive(&message).unwrap();
 
-        // Assert
         assert_eq!(received[0], Received::Game(write));
         let Received::Reply(reply) = &received[1] else {
             panic!("{received:?}");
@@ -185,34 +180,28 @@ mod tests {
     }
 
     #[test]
-    fn outgoing_frames_are_wrapped_only_on_an_engine_link() {
-        // Arrange
-        let game = frame(b"login");
+    fn large_compressed_frame_reassembles_and_decompresses() {
+        let mut link = ClientLink::new(Protocol::Engine, 16 * 1024);
+        let big = vec![b'Z'; 8 * 1024];
+        let wire = wrap_game(big.clone());
+        let mid = wire.len() / 2;
 
-        // Act
-        let plain = ClientLink::new(Protocol::Plain, 64).send(game.clone());
-        let engine = ClientLink::new(Protocol::Engine, 64).send(game.clone());
-
-        // Assert
-        assert_eq!(plain, game);
-        assert_eq!(open(&engine), Some(Envelope::Game(game)));
+        assert!(link.receive(&wire[..mid]).unwrap().is_empty());
+        assert_eq!(link.receive(&wire[mid..]).unwrap(), [Received::Game(big)]);
     }
 
     #[test]
     fn a_broken_stream_fails_closed_and_drops_what_was_pending() {
-        // Arrange
-        let mut empty = ClientLink::new(Protocol::Plain, 64);
-        let mut huge = ClientLink::new(Protocol::Plain, 64);
-        let mut plain_on_engine = ClientLink::new(Protocol::Engine, 64);
+        let mut empty = ClientLink::new(Protocol::Engine, 64);
+        let mut huge = ClientLink::new(Protocol::Engine, 64);
+        let mut bad = ClientLink::new(Protocol::Engine, 64);
 
-        // Act
         let errors = (
             empty.receive(&0u32.to_le_bytes()),
             huge.receive(&(64 + MAX_OVERHEAD as u32 + 1).to_le_bytes()),
-            plain_on_engine.receive(&frame(b"plain")),
+            bad.receive(&[2, 0, 0, 0, 0xFF, 0]),
         );
 
-        // Assert
         assert_eq!(
             errors,
             (
@@ -221,9 +210,6 @@ mod tests {
                 Err(LinkError::Malformed),
             )
         );
-        assert_eq!(
-            (empty.pending(), huge.pending(), plain_on_engine.pending()),
-            (0, 0, 0)
-        );
+        assert_eq!((empty.pending(), huge.pending(), bad.pending()), (0, 0, 0));
     }
 }
