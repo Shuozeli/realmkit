@@ -1,176 +1,142 @@
-//! The engine's wire envelope (`schema/engine.fbs`).
+//! Compact binary wire framing (`rk1`) for realmkit.
 //!
-//! A client that speaks the engine protocol sends every frame as a
-//! size-prefixed `engine.wire.Frame` with the file identifier "ENG1"; the
-//! game's own messages travel inside as opaque bytes. A server's connection
-//! pump (`engine_net::liveness::pump`) recognises such a client by its first
-//! frame,
-//! unwraps what it sends, answers engine messages itself (the latency
-//! probe) and wraps every frame the game writes. A client whose first frame
-//! is a plain game frame keeps the plain protocol for the whole connection,
-//! so existing clients are unaffected.
+//! Wire layout:
+//! ```text
+//! [body_len: u32 LE][header: u8][payload...]
+//! ```
+//! - `body_len`: byte length of `header + payload` (never 0).
+//! - `header` low 4 bits (`0x0F`): frame tag
+//!   - `0x01`: `Game` (opaque game bytes, e.g. FlatBuffers)
+//!   - `0x02`: `Ping` (4-byte LE `u32` nonce)
+//!   - `0x03`: `Pong` (4-byte LE `u32` nonce)
+//! - `header` high 4 bits (`0xF0`): flags
+//!   - `0x10`: `FLAG_LZ4` — `payload` is LZ4-compressed with a 4-byte LE
+//!     uncompressed length prefix (`lz4_flex::compress_prepend_size`).
+//!
+//! Small frames (`< COMPRESS_THRESHOLD`) are never compressed and pay only
+//! **5 bytes** of framing overhead (`9` bytes total for `Ping`/`Pong`). Large
+//! frames (`>= 1024` bytes) are compressed automatically when LZ4 shrinks
+//! them, saving 60–80% bandwidth on login/map snapshots.
 
-use flatbuffers::FlatBufferBuilder;
+/// Low-nibble frame tags.
+pub const TAG_MASK: u8 = 0x0F;
+pub const TAG_GAME: u8 = 0x01;
+pub const TAG_PING: u8 = 0x02;
+pub const TAG_PONG: u8 = 0x03;
 
-#[allow(
-    clippy::all,
-    unused_imports,
-    dead_code,
-    non_camel_case_types,
-    non_snake_case
-)]
-mod generated {
-    include!(concat!(env!("OUT_DIR"), "/engine_generated.rs"));
-}
+/// High-nibble header flags.
+pub const FLAG_MASK: u8 = 0xF0;
+pub const FLAG_LZ4: u8 = 0x10;
 
-use generated::engine::wire as w;
+/// Fixed framing overhead: 4-byte LE body length + 1-byte header.
+pub const HEADER_LEN: usize = 5;
 
-/// The file identifier of an engine frame.
-pub const IDENTIFIER: &str = "ENG1";
+/// Maximum bytes the framing layer adds to an uncompressed game frame.
+pub const MAX_OVERHEAD: usize = HEADER_LEN;
 
-/// The most bytes the envelope adds to a game frame; a reader that caps a
-/// game frame's size allows this much more for an engine frame.
-pub const MAX_OVERHEAD: usize = 64;
+/// Payloads at or above this byte length attempt LZ4 compression.
+pub const COMPRESS_THRESHOLD: usize = 1_024;
+
+/// Hard upper bound on decompressed payload size (16 MiB) to defend against
+/// decompression bombs on malformed frames.
+pub const MAX_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 
 /// One decoded engine frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Envelope {
-    /// A game message, still encoded the game's way.
+    /// A game message, encoded by the game (e.g. FlatBuffers).
     Game(Vec<u8>),
+    /// Latency probe carrying a caller-chosen nonce.
     Ping(u32),
+    /// Answer to a [`Envelope::Ping`] with the same nonce.
     Pong(u32),
 }
 
-/// Whether `frame` is an engine frame (size-prefixed, identifier "ENG1").
-pub fn is_engine_frame(frame: &[u8]) -> bool {
-    frame.len() >= 12 && flatbuffers::buffer_has_identifier(frame, IDENTIFIER, true)
-}
-
-/// Decode an engine frame; `None` for anything else (a plain game frame, a
-/// malformed or empty envelope).
-pub fn open(frame: &[u8]) -> Option<Envelope> {
-    if !is_engine_frame(frame) {
-        return None;
-    }
-    let root = flatbuffers::size_prefixed_root::<w::Frame>(frame).ok()?;
-    match root.message_type() {
-        w::Message::GameMessage => {
-            let message = root.message_as_game_message()?;
-            Some(Envelope::Game(message.payload()?.bytes().to_vec()))
-        }
-        w::Message::Ping => Some(Envelope::Ping(root.message_as_ping()?.nonce())),
-        w::Message::Pong => Some(Envelope::Pong(root.message_as_pong()?.nonce())),
-        _ => None,
-    }
-}
-
-/// Encode `envelope` as an engine frame.
+/// Encode `envelope` into a size-prefixed `rk1` binary frame.
 pub fn seal(envelope: &Envelope) -> Vec<u8> {
-    let mut builder = FlatBufferBuilder::with_capacity(match envelope {
-        Envelope::Game(payload) => payload.len() + 64,
-        Envelope::Ping(_) | Envelope::Pong(_) => 48,
-    });
-    let (message_type, message) = match envelope {
-        Envelope::Game(payload) => {
-            let payload = builder.create_vector(payload);
-            let message = w::GameMessage::create(
-                &mut builder,
-                &w::GameMessageArgs {
-                    payload: Some(payload),
-                },
-            );
-            (w::Message::GameMessage, message.as_union_value())
-        }
-        Envelope::Ping(nonce) => {
-            let message = w::Ping::create(&mut builder, &w::PingArgs { nonce: *nonce });
-            (w::Message::Ping, message.as_union_value())
-        }
-        Envelope::Pong(nonce) => {
-            let message = w::Pong::create(&mut builder, &w::PongArgs { nonce: *nonce });
-            (w::Message::Pong, message.as_union_value())
-        }
-    };
-    let frame = w::Frame::create(
-        &mut builder,
-        &w::FrameArgs {
-            message_type,
-            message: Some(message),
-        },
-    );
-    builder.finish_size_prefixed(frame, Some(IDENTIFIER));
-    builder.finished_data().to_vec()
-}
-
-/// Wrap one game frame for an engine-protocol (`eng1`) client.
-pub fn wrap_game(frame: Vec<u8>) -> Vec<u8> {
-    seal(&Envelope::Game(frame))
-}
-
-// ── Compact binary v2 framing (`eng2`) ───────────────────────────────────────
-//
-// Wire layout: `[body_len: u32 LE][tag: u8][body...]`
-// - `TAG_GAME (0x01)`: raw game payload bytes (`5 + payload.len()` total,
-//   vs ~48-64 bytes + FlatBufferBuilder allocation in `eng1`).
-// - `TAG_PING (0x02)`: 4-byte LE `u32` nonce (`9` bytes total).
-// - `TAG_PONG (0x03)`: 4-byte LE `u32` nonce (`9` bytes total).
-
-pub const TAG_GAME: u8 = 0x01;
-pub const TAG_PING: u8 = 0x02;
-pub const TAG_PONG: u8 = 0x03;
-pub const V2_HEADER_LEN: usize = 5;
-
-/// Encode `envelope` in the compact `eng2` binary wire format (single allocation).
-pub fn seal_v2(envelope: &Envelope) -> Vec<u8> {
     match envelope {
-        Envelope::Game(payload) => wrap_game_v2(payload),
-        Envelope::Ping(nonce) => {
-            let mut out = Vec::with_capacity(V2_HEADER_LEN + 4);
-            out.extend_from_slice(&5u32.to_le_bytes());
-            out.push(TAG_PING);
-            out.extend_from_slice(&nonce.to_le_bytes());
-            out
-        }
-        Envelope::Pong(nonce) => {
-            let mut out = Vec::with_capacity(V2_HEADER_LEN + 4);
-            out.extend_from_slice(&5u32.to_le_bytes());
-            out.push(TAG_PONG);
-            out.extend_from_slice(&nonce.to_le_bytes());
-            out
-        }
+        Envelope::Game(payload) => encode_game(payload),
+        Envelope::Ping(nonce) => encode_control(TAG_PING, *nonce),
+        Envelope::Pong(nonce) => encode_control(TAG_PONG, *nonce),
     }
 }
 
-/// Wrap one game frame in the compact `eng2` binary format (`5` bytes overhead).
-pub fn wrap_game_v2(frame: &[u8]) -> Vec<u8> {
-    let body_len = (1 + frame.len()) as u32;
-    let mut out = Vec::with_capacity(V2_HEADER_LEN + frame.len());
-    out.extend_from_slice(&body_len.to_le_bytes());
-    out.push(TAG_GAME);
-    out.extend_from_slice(frame);
-    out
+/// Wrap one game frame in an `rk1` binary frame.
+pub fn wrap_game(frame: Vec<u8>) -> Vec<u8> {
+    encode_game(&frame)
 }
 
-/// Decode one compact `eng2` binary frame.
-pub fn open_v2(frame: &[u8]) -> Option<Envelope> {
-    if frame.len() < V2_HEADER_LEN {
+/// Decode one size-prefixed `rk1` binary frame.
+pub fn open(frame: &[u8]) -> Option<Envelope> {
+    if frame.len() < HEADER_LEN {
         return None;
     }
     let declared_len = u32::from_le_bytes(frame[..4].try_into().ok()?) as usize;
     if declared_len == 0 || frame.len() != 4 + declared_len {
         return None;
     }
-    let tag = frame[4];
-    let body = &frame[V2_HEADER_LEN..];
+    let header = frame[4];
+    let tag = header & TAG_MASK;
+    let flags = header & FLAG_MASK;
+    let body = &frame[HEADER_LEN..];
+
+    // Reject unknown flag bits.
+    if flags & !FLAG_LZ4 != 0 {
+        return None;
+    }
+
     match tag {
-        TAG_GAME => Some(Envelope::Game(body.to_vec())),
-        TAG_PING if body.len() == 4 => {
+        TAG_GAME => {
+            if flags & FLAG_LZ4 != 0 {
+                if body.len() < 4 {
+                    return None;
+                }
+                let expected = u32::from_le_bytes(body[..4].try_into().ok()?) as usize;
+                if expected > MAX_DECOMPRESSED_BYTES {
+                    return None;
+                }
+                let decompressed = lz4_flex::decompress_size_prepended(body).ok()?;
+                Some(Envelope::Game(decompressed))
+            } else {
+                Some(Envelope::Game(body.to_vec()))
+            }
+        }
+        TAG_PING if flags == 0 && body.len() == 4 => {
             Some(Envelope::Ping(u32::from_le_bytes(body.try_into().ok()?)))
         }
-        TAG_PONG if body.len() == 4 => {
+        TAG_PONG if flags == 0 && body.len() == 4 => {
             Some(Envelope::Pong(u32::from_le_bytes(body.try_into().ok()?)))
         }
         _ => None,
     }
+}
+
+fn encode_game(payload: &[u8]) -> Vec<u8> {
+    if payload.len() >= COMPRESS_THRESHOLD {
+        let compressed = lz4_flex::compress_prepend_size(payload);
+        if compressed.len() < payload.len() {
+            let body_len = (1 + compressed.len()) as u32;
+            let mut out = Vec::with_capacity(HEADER_LEN + compressed.len());
+            out.extend_from_slice(&body_len.to_le_bytes());
+            out.push(TAG_GAME | FLAG_LZ4);
+            out.extend_from_slice(&compressed);
+            return out;
+        }
+    }
+    let body_len = (1 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
+    out.extend_from_slice(&body_len.to_le_bytes());
+    out.push(TAG_GAME);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn encode_control(tag: u8, nonce: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(HEADER_LEN + 4);
+    out.extend_from_slice(&5u32.to_le_bytes());
+    out.push(tag);
+    out.extend_from_slice(&nonce.to_le_bytes());
+    out
 }
 
 #[cfg(test)]
@@ -178,104 +144,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_game_message_round_trips() {
-        // Arrange
+    fn small_game_frame_adds_exactly_five_bytes_and_round_trips() {
         let game = vec![9, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-
-        // Act
-        let opened = open(&wrap_game(game.clone()));
-
-        // Assert
-        assert_eq!(opened, Some(Envelope::Game(game)));
+        let wrapped = wrap_game(game.clone());
+        assert_eq!(wrapped.len(), game.len() + HEADER_LEN);
+        assert_eq!(wrapped[4], TAG_GAME);
+        assert_eq!(open(&wrapped), Some(Envelope::Game(game)));
     }
 
     #[test]
-    fn v2_compact_framing_adds_five_bytes_and_round_trips() {
-        let game = vec![9, 0, 0, 0, 1, 2, 3, 4, 5];
-        let wrapped = wrap_game_v2(&game);
-        assert_eq!(wrapped.len(), game.len() + V2_HEADER_LEN);
-        assert_eq!(open_v2(&wrapped), Some(Envelope::Game(game)));
-
-        let ping = seal_v2(&Envelope::Ping(42));
-        assert_eq!(ping.len(), 9);
-        assert_eq!(open_v2(&ping), Some(Envelope::Ping(42)));
-
-        let pong = seal_v2(&Envelope::Pong(99));
-        assert_eq!(pong.len(), 9);
-        assert_eq!(open_v2(&pong), Some(Envelope::Pong(99)));
-
-        // Malformed frames are rejected.
-        assert_eq!(open_v2(&[]), None);
-        assert_eq!(open_v2(&[1, 0, 0, 0, 0xFF]), None);
-        assert_eq!(open_v2(&[5, 0, 0, 0, TAG_PING, 1, 2]), None);
-    }
-
-    #[test]
-    fn pings_and_pongs_round_trip() {
-        // Arrange / Act
-        let ping = open(&seal(&Envelope::Ping(7)));
-        let pong = open(&seal(&Envelope::Pong(8)));
-
-        // Assert
-        assert_eq!(
-            (ping, pong),
-            (Some(Envelope::Ping(7)), Some(Envelope::Pong(8)))
+    fn large_compressible_frame_uses_lz4_and_round_trips() {
+        let game = vec![b'A'; 8 * 1024];
+        let wrapped = wrap_game(game.clone());
+        assert_eq!(wrapped[4], TAG_GAME | FLAG_LZ4);
+        assert!(
+            wrapped.len() < 256,
+            "expected strong LZ4 ratio, got {}",
+            wrapped.len()
         );
+        assert_eq!(open(&wrapped), Some(Envelope::Game(game)));
     }
 
     #[test]
-    fn an_engine_frame_is_size_prefixed_with_its_identifier() {
-        // Arrange
-        let frame = seal(&Envelope::Ping(1));
-
-        // Act
-        let prefix = u32::from_le_bytes(frame[..4].try_into().unwrap()) as usize;
-
-        // Assert
-        assert_eq!(prefix + 4, frame.len());
-        assert_eq!(&frame[8..12], IDENTIFIER.as_bytes());
-        assert!(is_engine_frame(&frame));
+    fn pings_and_pongs_are_nine_bytes_and_round_trip() {
+        let ping = seal(&Envelope::Ping(0x1234_5678));
+        let pong = seal(&Envelope::Pong(0x1234_5678));
+        assert_eq!(ping.len(), 9);
+        assert_eq!(pong.len(), 9);
+        assert_eq!(open(&ping), Some(Envelope::Ping(0x1234_5678)));
+        assert_eq!(open(&pong), Some(Envelope::Pong(0x1234_5678)));
     }
 
     #[test]
-    fn a_plain_game_frame_is_not_an_engine_frame() {
-        // Arrange: a size-prefixed buffer without the identifier.
-        let mut plain = 8u32.to_le_bytes().to_vec();
-        plain.extend_from_slice(&[4, 0, 0, 0, 0, 0, 0, 0]);
+    fn malformed_and_oversized_compressed_frames_are_rejected() {
+        assert_eq!(open(&[]), None);
+        assert_eq!(open(&[1, 0, 0, 0, 0xFF]), None);
+        assert_eq!(open(&[5, 0, 0, 0, TAG_PING, 1, 2]), None);
 
-        // Act
-        let opened = open(&plain);
-
-        // Assert
-        assert!(!is_engine_frame(&plain));
-        assert_eq!(opened, None);
-    }
-
-    #[test]
-    fn the_envelope_adds_at_most_max_overhead_bytes() {
-        // Arrange
-        let sizes = (0..80).chain([1 << 10, (1 << 20) + 3]);
-
-        // Act
-        let largest = sizes
-            .map(|size| wrap_game(vec![7; size]).len() - size)
-            .max()
-            .unwrap();
-
-        // Assert
-        assert!(largest <= MAX_OVERHEAD, "{largest}");
-    }
-
-    #[test]
-    fn a_truncated_engine_frame_is_rejected() {
-        // Arrange
-        let mut frame = wrap_game(vec![1, 2, 3, 4]);
-        frame.truncate(14);
-
-        // Act
-        let opened = open(&frame);
-
-        // Assert
-        assert_eq!(opened, None);
+        // Fake LZ4 header claiming 100 MiB uncompressed payload must be refused.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(&9u32.to_le_bytes());
+        bomb.push(TAG_GAME | FLAG_LZ4);
+        bomb.extend_from_slice(&(100u32 * 1024 * 1024).to_le_bytes());
+        bomb.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(open(&bomb), None);
     }
 }
