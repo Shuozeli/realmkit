@@ -20,6 +20,8 @@
 //! per-map broadcast channel is needed. Results are ordered by key, so a
 //! replay sends the same messages in the same order.
 
+pub mod index;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use engine_sync::Known;
