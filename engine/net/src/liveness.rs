@@ -26,11 +26,13 @@
 //! Dropping the peer closes the inbound channel, and the session then leaves
 //! through its normal save path.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::StreamExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::Instant;
 
 /// How a link's writes are paced and when its peer counts as gone. Start
@@ -51,6 +53,9 @@ pub struct Limits {
     pub ping_every: Duration,
     /// Silence (no frame, no pong) after which the peer counts as gone.
     pub peer_silence_limit: Duration,
+    /// Maximum outbound frames queued per connection before dropping a slow
+    /// peer to prevent unbounded memory growth.
+    pub max_outbound_frames: usize,
 }
 
 impl Limits {
@@ -70,10 +75,11 @@ impl Limits {
         message_max_bytes: 32 * 1024,
         ping_every: Duration::from_secs(15),
         peer_silence_limit: Duration::from_secs(45),
+        max_outbound_frames: 512,
     };
 
     /// Panics on a limit the pump cannot run with: a zero message size,
-    /// link speed or ping interval.
+    /// link speed, ping interval, or outbound queue capacity.
     pub fn assert_valid(&self) {
         assert!(self.message_max_bytes > 0, "message_max_bytes must be > 0");
         assert!(
@@ -81,6 +87,10 @@ impl Limits {
             "write_min_bytes_per_sec must be > 0"
         );
         assert!(!self.ping_every.is_zero(), "ping_every must be > 0");
+        assert!(
+            self.max_outbound_frames > 0,
+            "max_outbound_frames must be > 0"
+        );
     }
 
     /// How long one write of `len` bytes may take before the peer counts as
@@ -91,9 +101,9 @@ impl Limits {
     }
 
     /// The WebSocket messages that carry one outbound frame, in order.
-    pub fn ws_messages(&self, frame: Vec<u8>) -> impl Iterator<Item = axum::body::Bytes> {
+    pub fn ws_messages(&self, frame: impl Into<Bytes>) -> impl Iterator<Item = Bytes> {
         let max = self.message_max_bytes;
-        let frame = axum::body::Bytes::from(frame);
+        let frame: Bytes = frame.into();
         let len = frame.len().max(1);
         (0..len)
             .step_by(max)
@@ -113,7 +123,7 @@ impl Default for Limits {
 }
 
 /// Send one outbound frame; false when the peer is gone.
-async fn send_frame(socket: &mut WebSocket, limits: &Limits, frame: Vec<u8>) -> bool {
+async fn send_frame(socket: &mut WebSocket, limits: &Limits, frame: impl Into<Bytes>) -> bool {
     for message in limits.ws_messages(frame) {
         if !send_bounded(socket, limits, Message::Binary(message)).await {
             return false;
@@ -136,6 +146,10 @@ pub const RESTART_CLOSE_CODE: u16 = 1012;
 /// The close code after [`crate::connection::PlainLinks::Refuse`]'s notice
 /// (WebSocket 1008, policy violation): the client is too old to be served.
 pub const PLAIN_REFUSED_CLOSE_CODE: u16 = 1008;
+
+/// Close code 1008 (Policy Violation) when a peer's bounded outbound queue
+/// fills up because the peer is not reading fast enough.
+pub const SLOW_PEER_CLOSE_CODE: u16 = 1008;
 
 async fn send_bounded(socket: &mut WebSocket, limits: &Limits, message: Message) -> bool {
     // Only binary frames carry game data; control frames are tiny.
@@ -165,9 +179,10 @@ pub async fn pump(
     mut socket: WebSocket,
     limits: Limits,
     plain: crate::connection::PlainLinks,
-    mut outbound: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut outbound: mpsc::Receiver<Bytes>,
     inbound: mpsc::UnboundedSender<Vec<u8>>,
     mut close: oneshot::Receiver<CloseFrame>,
+    slow_peer: Arc<Notify>,
 ) {
     limits.assert_valid();
     let mut ping = tokio::time::interval_at(Instant::now() + limits.ping_every, limits.ping_every);
@@ -178,11 +193,36 @@ pub async fn pump(
     let mut protocol = Protocol::on_upgrade(socket.protocol().map(|value| value.as_bytes()));
     loop {
         tokio::select! {
+            // Slow-consumer backpressure: outbound queue overflowed.
+            _ = slow_peer.notified() => {
+                tracing::info!(
+                    "[ws] outbound queue full ({} frames); dropping slow peer",
+                    limits.max_outbound_frames
+                );
+                let _ = send_bounded(
+                    &mut socket,
+                    &limits,
+                    Message::Close(Some(CloseFrame {
+                        code: SLOW_PEER_CLOSE_CODE,
+                        reason: "slow consumer".into(),
+                    })),
+                )
+                .await;
+                break;
+            }
             // Outbound: send queued messages to the client.
             Some(data) = outbound.recv() => {
                 let started = Instant::now();
-                let data = protocol.outgoing(data);
-                if !send_frame(&mut socket, &limits, data).await {
+                let sent = match protocol {
+                    Protocol::Plain | Protocol::Undecided => {
+                        send_frame(&mut socket, &limits, data).await
+                    }
+                    Protocol::Engine | Protocol::EngineV2 => {
+                        let wrapped = protocol.outgoing(data.to_vec());
+                        send_frame(&mut socket, &limits, wrapped).await
+                    }
+                };
+                if !sent {
                     break;
                 }
                 last_heard = credit_write_time(last_heard, started, Instant::now());
@@ -273,8 +313,16 @@ pub async fn pump(
                 // The session ended: deliver what it queued last (a kick
                 // reason, for example), then close with its code.
                 while let Ok(data) = outbound.try_recv() {
-                    let data = protocol.outgoing(data);
-                    if !send_frame(&mut socket, &limits, data).await {
+                    let sent = match protocol {
+                        Protocol::Plain | Protocol::Undecided => {
+                            send_frame(&mut socket, &limits, data).await
+                        }
+                        Protocol::Engine | Protocol::EngineV2 => {
+                            let wrapped = protocol.outgoing(data.to_vec());
+                            send_frame(&mut socket, &limits, wrapped).await
+                        }
+                    };
+                    if !sent {
                         return;
                     }
                 }

@@ -116,7 +116,7 @@ async fn answer<E: Endpoint>(
     // The ticket lives in the upgrade callback: through a pending upgrade,
     // and dropped with the callback when the upgrade fails.
     upgrade
-        .protocols([engine_wire::protocol::SUBPROTOCOL])
+        .protocols(engine_wire::protocol::SUBPROTOCOLS.iter().copied())
         .max_message_size(max_message_bytes)
         .max_frame_size(max_message_bytes)
         .on_failed_upgrade(|error| tracing::warn!(%error, "WebSocket upgrade failed"))

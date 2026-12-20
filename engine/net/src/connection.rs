@@ -13,8 +13,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, WebSocket};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::liveness::Limits;
 
@@ -44,10 +45,33 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// Outbound frames of one connection. Each `write` is one frame.
+/// Outbound frames of one connection. Each `write` (or [`Self::send_bytes`])
+/// enqueues one frame onto the connection's bounded outbound channel.
 pub struct FrameWriter {
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    tx: mpsc::Sender<Bytes>,
+    slow_peer: Arc<Notify>,
     transform: Option<FrameTransform>,
+}
+
+impl FrameWriter {
+    /// Enqueue a pre-encoded [`Bytes`] frame with zero copy when no per-frame
+    /// transform is installed. Returns `false` if the link is closed or the
+    /// bounded queue is full (in which case the pump is signaled to drop the
+    /// slow peer).
+    pub fn send_bytes(&self, frame: Bytes) -> bool {
+        let frame = match &self.transform {
+            Some(transform) => Bytes::from(transform(frame.to_vec())),
+            None => frame,
+        };
+        match self.tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.slow_peer.notify_one();
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
 }
 
 impl tokio::io::AsyncWrite for FrameWriter {
@@ -56,13 +80,7 @@ impl tokio::io::AsyncWrite for FrameWriter {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        let frame = match &self.transform {
-            Some(transform) => transform(buf.to_vec()),
-            None => buf.to_vec(),
-        };
-        // A closed link is noticed by the reader side and the liveness pump;
-        // a frame for a closed link is dropped.
-        let _ = self.tx.send(frame);
+        let _ = self.send_bytes(Bytes::copy_from_slice(buf));
         Poll::Ready(Ok(buf.len()))
     }
 
@@ -161,15 +179,21 @@ pub fn open(
     plain: PlainLinks,
 ) -> (FrameWriter, FrameReader, Link) {
     limits.assert_valid();
-    let (send_tx, send_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (send_tx, send_rx) = mpsc::channel::<Bytes>(limits.max_outbound_frames);
     let (recv_tx, recv_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let (close_tx, close_rx) = oneshot::channel::<CloseFrame>();
-    let pump = AbortOnDrop(tokio::spawn(async move {
-        crate::liveness::pump(socket, limits, plain, send_rx, recv_tx, close_rx).await;
+    let slow_peer = Arc::new(Notify::new());
+    let pump = AbortOnDrop(tokio::spawn({
+        let slow_peer = Arc::clone(&slow_peer);
+        async move {
+            crate::liveness::pump(socket, limits, plain, send_rx, recv_tx, close_rx, slow_peer)
+                .await;
+        }
     }));
     (
         FrameWriter {
             tx: send_tx,
+            slow_peer,
             transform,
         },
         FrameReader {
@@ -204,9 +228,10 @@ mod tests {
     #[tokio::test]
     async fn each_write_becomes_one_transformed_frame() {
         // Arrange
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(8);
         let mut writer = FrameWriter {
             tx,
+            slow_peer: Arc::new(Notify::new()),
             transform: Some(Arc::new(|mut frame: Vec<u8>| {
                 frame.push(b'!');
                 frame
@@ -218,8 +243,24 @@ mod tests {
         writer.write_all(b"two").await.unwrap();
 
         // Assert
-        assert_eq!(rx.recv().await.unwrap(), b"one!");
-        assert_eq!(rx.recv().await.unwrap(), b"two!");
+        assert_eq!(rx.recv().await.unwrap().as_ref(), b"one!");
+        assert_eq!(rx.recv().await.unwrap().as_ref(), b"two!");
+    }
+
+    #[tokio::test]
+    async fn full_outbound_queue_signals_slow_peer_instead_of_growing_unbounded() {
+        let (tx, _rx) = mpsc::channel(2);
+        let slow_peer = Arc::new(Notify::new());
+        let writer = FrameWriter {
+            tx,
+            slow_peer: Arc::clone(&slow_peer),
+            transform: None,
+        };
+        assert!(writer.send_bytes(Bytes::from_static(b"a")));
+        assert!(writer.send_bytes(Bytes::from_static(b"b")));
+        // 3rd frame overflows the 2-frame bound and notifies the pump.
+        assert!(!writer.send_bytes(Bytes::from_static(b"c")));
+        slow_peer.notified().await;
     }
 
     #[tokio::test]
