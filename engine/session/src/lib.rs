@@ -27,6 +27,7 @@
 //! with the error when `before_event` fails.
 
 pub mod commands;
+pub mod guard;
 pub mod lobby;
 pub mod online;
 pub mod shutdown;

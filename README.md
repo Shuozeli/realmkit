@@ -21,11 +21,19 @@ It was extracted from a production MMORPG server, [Shuozeli/xlqy](https://github
 | `engine-host` | `Owner<S, K>`: one task owns state `S`; jobs (`run`, `post`), per-key gates (`run_for`, `Ctx::gate`), leases, a paced tick, stats |
 | `engine-net` | The game's WebSocket endpoint (`Endpoint`), connection pump, liveness limits, disconnect reasons, Origin allowlist, no-JSON serving guard |
 | `engine-wire` | The wire envelope (`engine.fbs`), protocol negotiation and the client-side link (`ClientLink`); no runtime dependencies, so clients use it too |
-| `engine-session` | `drive`: one connected player's event loop (`SessionHandler`); command table and phase gate (`commands`, `lobby::gate`); login and character-select loop (`lobby`); online table (`online`); takeover and shutdown |
+| `engine-session` | `drive`: one connected player's event loop (`SessionHandler`); command table and phase gate (`commands`, `lobby::gate`); login and character-select loop (`lobby`); login rate-limiting and per-IP concurrent session guard (`guard`); online table (`online`); takeover and shutdown |
 | `engine-space` | `Interest<K>`: entities on a grid, view rectangles, who should be told about whom when someone enters, moves or leaves |
 | `engine-sync` | `Known<K>`: what one client has been told, with deterministic introductions and removals |
 | `engine-persist` | SQLite with versioned schemas, `writer` (a storage thread), `write_behind` batches, Argon2 passwords, resume tokens |
 | `engine-client` | The generic half of a game client: the connection's session phase and what may be sent in it (`PhaseGate`), reconnect backoff (`Backoff`, `Reconnect`) |
+
+### MMORPG domain libraries (`mmorpg/`)
+
+Higher-level, game-agnostic state machines that sit above `engine/` and remain decoupled from any game's protocol or data model:
+
+| Crate | What it does |
+|---|---|
+| `mmorpg-party` | `PartyRegistry<Id, M, P>`: server-authoritative party/group roster, leadership transfer, reconnect grace slots, display ordering, round-robin rotation, and O(1) member lookup |
 
 ## Try it
 
