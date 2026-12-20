@@ -421,7 +421,7 @@ impl<Id: Clone + Eq + Hash, M, P: Default> PartyRegistry<Id, M, P> {
         })
     }
 
-    /// Kick a present member (leader-only).
+    /// Kick a present or absent member (leader-only).
     pub fn kick_member(
         &mut self,
         actor_id: &Id,
@@ -431,17 +431,38 @@ impl<Id: Clone + Eq + Hash, M, P: Default> PartyRegistry<Id, M, P> {
             .member_index
             .get(actor_id)
             .ok_or(PartyError::NotFound)?;
-        let party = self.parties.get(&party_id).ok_or(PartyError::NotFound)?;
-        if &party.leader != actor_id {
+        let (is_leader, is_present, is_absent) = {
+            let party = self.parties.get(&party_id).ok_or(PartyError::NotFound)?;
+            (
+                &party.leader == actor_id,
+                party.contains_present(target_id),
+                party.absent.iter().any(|a| &a.id == target_id),
+            )
+        };
+        if !is_leader {
             return Err(PartyError::NotLeader);
         }
         if actor_id == target_id {
             return Err(PartyError::CannotKickSelf);
         }
-        if !party.contains_present(target_id) {
-            return Err(PartyError::NotMember);
+        if is_present {
+            return self.remove_member(target_id).ok_or(PartyError::NotMember);
         }
-        self.remove_member(target_id).ok_or(PartyError::NotMember)
+        if is_absent {
+            let party = self
+                .parties
+                .get_mut(&party_id)
+                .ok_or(PartyError::NotFound)?;
+            party.absent.retain(|a| &a.id != target_id);
+            self.absent_index.remove(target_id);
+            return Ok(LeaveOutcome {
+                party_id,
+                new_leader: Some(party.leader.clone()),
+                remaining_present: party.present_ids(),
+                cleared_absent: vec![target_id.clone()],
+            });
+        }
+        Err(PartyError::NotMember)
     }
 
     /// Transfer leadership to another present member (leader-only).
@@ -680,6 +701,24 @@ mod tests {
         let present = reg.disband(&2).unwrap();
         assert_eq!(present, vec![1, 2]);
         assert!(reg.is_empty());
+    }
+
+    #[test]
+    fn leader_can_kick_absent_member() {
+        let mut reg: PartyRegistry<String> = PartyRegistry::default();
+        let t0 = Instant::now();
+        let pid = reg.create("alice".into(), ()).unwrap();
+        reg.add_member(pid, "bob".into(), ()).unwrap();
+        reg.mark_absent(&"bob".to_string(), t0).unwrap();
+
+        let kicked = reg
+            .kick_member(&"alice".to_string(), &"bob".to_string())
+            .unwrap();
+        assert_eq!(kicked.party_id, pid);
+        assert_eq!(kicked.remaining_present, vec!["alice"]);
+        assert_eq!(kicked.cleared_absent, vec!["bob"]);
+        assert!(!reg.is_absent(&"bob".to_string()));
+        assert!(reg.restore_absent(&"bob".to_string(), ()).is_none());
     }
 
     #[test]
