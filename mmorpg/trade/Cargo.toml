@@ -1,0 +1,8 @@
+[package]
+name        = "mmorpg-trade"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "MMORPG library: two-phase direct player-to-player trade escrow state machine with lock/confirm anti-tamper guards."
+
+[dependencies]

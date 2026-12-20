@@ -11,6 +11,7 @@ members = [
     "engine/sync",
     "engine/wire",
     "mmorpg/party",
+    "mmorpg/trade",
     "examples/demo-game",
 ]
 
